@@ -1,5 +1,5 @@
 name=MiConnectFilter
 author=miconnect
-description=HyperOS 3/4 (Android 16/17) fast-connect popup filter: strict earbud MAC whitelist across MiLink, Bluetooth extension/stack processes; non-whitelisted Xiaomi earbuds blocked, paired or not; 5-min temporary bypass; per-device popup backgrounds and font color
+description=小米耳机妙享连接弹窗白名单过滤：只放行白名单耳机，支持弹窗背景与断联电量显示
 minApiVersion=101
 targetApiVersion=102

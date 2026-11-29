@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.wang2035.miconnectfilter"
-    android:versionCode="98"
-    android:versionName="1.97">
+    android:versionCode="100"
+    android:versionName="1.99">
 
     <uses-sdk
         android:minSdkVersion="27"
@@ -60,7 +60,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="HyperOS fast-connect popup filter: MAC whitelist for Xiaomi earbuds, paired devices always allowed, 5-min temporary bypass for adding new devices" />
+            android:value="小米耳机妙享连接弹窗白名单过滤：只放行白名单耳机，支持弹窗背景与断联电量显示" />
         <meta-data
             android:name="xposedminversion"
             android:value="101" />
