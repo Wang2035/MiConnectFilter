@@ -326,7 +326,9 @@ object BatteryStore {
         if (cur[key] == norm) return false
         val next = LinkedHashMap(cur)
         next[key] = norm
-        p.edit().putString(KEY3, FilterConfig.renderBattery3Map(next)).apply()
+        // commit 同步落盘：apply 是异步刷盘，应用进程被系统杀掉时可能没刷出去，
+        // 落盘里就一直留着旧三值（如 95,95,90），之后每次同步都把进程回滚
+        p.edit().putString(KEY3, FilterConfig.renderBattery3Map(next)).commit()
         return true
     }
 

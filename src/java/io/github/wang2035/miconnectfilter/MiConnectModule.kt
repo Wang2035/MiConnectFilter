@@ -1069,17 +1069,45 @@ class MiConnectModule : XposedModule() {
                             battery3Csv = intent.getStringExtra("battery3") ?: "",
                             batteryKeep = intent.getBooleanExtra("battery_keep", true),
                         )
-                        busConfig = cfg
-                        config = cfg
+                        // battery3 本地优先：进程里的记录是事件驱动实时更新的，设置页
+                        // 渲染的却是它落盘里的存货——实证：进程已抓到 (60,65,90) 时，
+                        // 设置页 conf 里仍是旧的 (95,95,90)。整表照收会把记录回滚成
+                        // 旧值，断联久了只要来一次同步或进程重启，补值就变回旧数。
+                        // 本地与收到的不同时以本地为准，并回传一份让设置页落盘愈合。
+                        var mergedCfg = cfg
+                        try {
+                            val local3 = config.battery3
+                            if (local3.isNotEmpty()) {
+                                val merged = LinkedHashMap(cfg.battery3)
+                                val diffMacs = ArrayList<String>()
+                                for ((k, v) in local3) {
+                                    if (merged[k] != v) {
+                                        merged[k] = v
+                                        MacUtil.macOfKey(k)?.let { diffMacs.add(it) }
+                                    }
+                                }
+                                if (diffMacs.isNotEmpty()) {
+                                    mergedCfg = cfg.copy(battery3 = merged)
+                                    lg("battery3 local wins over broadcast for $diffMacs")
+                                    for (mac in diffMacs) {
+                                        synchronized(lastTripleSent) { lastTripleSent.remove(mac) }
+                                        val csvBack = merged[MacUtil.keyOf(mac)] ?: continue
+                                        reportTriple(mac, csvBack)
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        busConfig = mergedCfg
+                        config = mergedCfg
                         configSource = "broadcast"
-                        lg("config via broadcast: enabled=${cfg.enabled} wl=${cfg.whitelist.size} bypass_until=${cfg.bypassUntilMs} battery3=${cfg.battery3}")
+                        lg("config via broadcast: enabled=${mergedCfg.enabled} wl=${mergedCfg.whitelist.size} bypass_until=${mergedCfg.bypassUntilMs} battery3=${mergedCfg.battery3}")
                         log("CONFIG", null, "via broadcast bypass_until=${cfg.bypassUntilMs} wl=${cfg.whitelist.size}")
                         // 落盘到目标应用私有目录，下次该进程重启直接读缓存，不依赖谁再发广播
                         try {
                             val ctx = appContext
                             if (ctx != null) {
                                 File(ctx.filesDir, "miconnectfilter.conf").writeText(
-                                    FilterConfig.render(cfg.enabled, cfg.whitelist, cfg.bypassUntilMs, cfg.debug, cfg.bgMap, cfg.bgOpts, cfg.fontColor, cfg.battery, cfg.batterySync, cfg.battery3, cfg.batteryKeep),
+                                    FilterConfig.render(cfg.enabled, cfg.whitelist, cfg.bypassUntilMs, cfg.debug, cfg.bgMap, cfg.bgOpts, cfg.fontColor, cfg.battery, cfg.batterySync, mergedCfg.battery3, cfg.batteryKeep),
                                 )
                             }
                         } catch (_: Throwable) {}
@@ -1248,6 +1276,20 @@ class MiConnectModule : XposedModule() {
     // 设备的清除调用，写入原样放行：不轮询、不自存、零额外功耗。
     // 受 config.batterySync 控制，关了不拦（系统恢复原样删除）。
 
+    /** 设备当前是否处于连接态（BluetoothAdapter.getConnectionState 是隐藏 API，反射调）。
+     *  拿不到就返回 null，调用方按未知处理。 */
+    private fun deviceConnected(dev: BluetoothDevice?): Boolean? {
+        if (dev == null) return null
+        return try {
+            val ctx = appContext ?: return null
+            val mgr = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager ?: return null
+            val adapter = mgr.adapter ?: return null
+            val m = adapter.javaClass.getMethod("getConnectionState", BluetoothDevice::class.java)
+            val state = (m.invoke(adapter, dev) as? Int) ?: return null
+            state == 2 // BluetoothProfile.STATE_CONNECTED
+        } catch (_: Throwable) { null }
+    }
+
     private fun hookSaveLastBattery(cl: ClassLoader) {
         hookAll(cl, "com.android.bluetooth.ble.app.headset.FragmentHandler",
             { m -> m.name == "saveLastBattery" && m.parameterTypes.size == 3 },
@@ -1262,7 +1304,25 @@ class MiConnectModule : XposedModule() {
                                 val strW = chain.args.getOrNull(0) as? String
                                 if (normW != null && strW != null && config.whitelist.contains(normW)) {
                                     lg("batt write raw $normW str=$strW")
-                                    reportTriple(normW, strW)
+                                    // 断联后不再收缓存写入：设备已断开时系统还会零星写缓存
+                                    // （盒子给耳机供电后盒电量下降、待机自耗等），收了就会把
+                                    // 断开瞬间定格的值慢慢拖低。只在连接中、开盖窗口内，
+                                    // 或卡上还有有效位（单耳在外）时才收，再过冻结表。
+                                    val seenW = lastSeenTriple[normW]
+                                    val seenAnyValid = seenW != null && (0..2).any { slotVal(seenW[it]) != null }
+                                    val inOpenW = (openSessionUntil[normW] ?: 0L) > SystemClock.elapsedRealtime()
+                                    if (deviceConnected(devW) == false && !inOpenW && !seenAnyValid) {
+                                        lg("batt write skipped disconnected $normW str=$strW")
+                                    } else {
+                                        val numsW = strW.split(',').mapNotNull { it.trim().toIntOrNull()?.and(0x7F) }
+                                        if (numsW.size == 3 && numsW.all { it in 0..100 }) {
+                                            val csvW = frozenCsv(normW, numsW)
+                                            if (csvW != null) reportTriple(normW, csvW)
+                                            else lg("batt write frozen $normW raw=$strW")
+                                        } else {
+                                            reportTriple(normW, strW)
+                                        }
+                                    }
                                 }
                             }
                             if (config.batterySync && config.batteryKeep && chain.args.getOrNull(2) == true) {
@@ -1273,6 +1333,8 @@ class MiConnectModule : XposedModule() {
                                     lg("battery cache clear vetoed for $norm")
                                     // 整机断开瞬间：把卡上最后显示的三值存下来（比缓存新）
                                     snapshotTriple(norm, null, lastSeenTriple[norm])
+                                    val fm = frozenMask(norm)
+                                    for (i in 0..2) fm[i] = true
                                     reportDisconnect(norm)
                                     return null
                                 }
@@ -1299,6 +1361,27 @@ class MiConnectModule : XposedModule() {
     /** 开盖窗口（毫秒，elapsedRealtime）：某位耳机/盒从断开变回连接（开盖）
      *  时开窗 30 秒，窗口内卡重发的新值才并入记录；平时佩戴不抓。 */
     private val openSessionUntil = HashMap<String, Long>()
+
+    /** 已断开的位（左/右/盒）冻结：断开瞬间的值定格，之后系统缓存里
+     *  再写入的新值（比如回盒耳机在盒里充电、电量涨了）不许覆盖，
+     *  否则断联很久后显示的就不是断开时的电量了。该位重新连上才解冻。 */
+    private val frozenSlots = HashMap<String, BooleanArray>()
+
+    private fun frozenMask(mac: String): BooleanArray =
+        frozenSlots.getOrPut(mac) { BooleanArray(3) }
+
+    /** 缓存写入进记录前过一遍冻结表：冻结的位用记录里的旧值顶替；
+     *  顶替后与记录完全一致（没有未冻结的位变化）就返回 null 不写。 */
+    private fun frozenCsv(mac: String, nums: List<Int>): String? {
+        val mask = frozenSlots[mac] ?: return nums.joinToString(",")
+        if (mask.none { it }) return nums.joinToString(",")
+        val base = parseTripleCsv(config.battery3For(mac)) ?: readCachedTriple(mac)
+            ?: return nums.joinToString(",")
+        val baseArr = intArrayOf(base.first, base.second, base.third)
+        val out = IntArray(3) { i -> if (mask[i]) baseArr[i] else nums[i] }
+        val csv = out.joinToString(",")
+        return if (csv == baseArr.joinToString(",")) null else csv
+    }
 
     private fun slotVal(v: Int): Int? {
         val m = v and 0x7F
@@ -1339,7 +1422,8 @@ class MiConnectModule : XposedModule() {
         var changed = false
         for (i in 0..2) {
             val v = slotVal(arr[i])
-            if (v != null && v != baseArr[i]) { out[i] = v; changed = true } else out[i] = baseArr[i]
+            val frozen = frozenSlots[mac]?.get(i) == true
+            if (v != null && !frozen && v != baseArr[i]) { out[i] = v; changed = true } else out[i] = baseArr[i]
         }
         if (changed) reportTriple(mac, out.joinToString(","))
     }
@@ -1362,19 +1446,31 @@ class MiConnectModule : XposedModule() {
                                     val prev = lastSeenTriple[norm]
                                     lg("card post $norm in=${incoming.joinToString(",")} prev=${prev?.joinToString(",")}")
                                     val nowMs = SystemClock.elapsedRealtime()
+                                    val mask = frozenMask(norm)
                                     var returned = prev == null &&
                                         slotVal(incoming[0]) != null && slotVal(incoming[1]) != null && slotVal(incoming[2]) != null
                                     var dropped = false
-                                    if (prev != null) {
+                                    val droppedSlots = BooleanArray(3)
+                                    if (prev == null) {
+                                        // 进程刚起来时先按当前帖定冻结表：帖里缺的位就是已断开的位
+                                        for (i in 0..2) mask[i] = slotVal(incoming[i]) == null
+                                    } else {
                                         for (i in 0..2) {
-                                            if (slotVal(prev[i]) == null && slotVal(incoming[i]) != null) returned = true
-                                            if (slotVal(prev[i]) != null && slotVal(incoming[i]) == null) dropped = true
+                                            if (slotVal(prev[i]) == null && slotVal(incoming[i]) != null) {
+                                                returned = true
+                                                mask[i] = false // 重新连上，解冻
+                                            }
+                                            if (slotVal(prev[i]) != null && slotVal(incoming[i]) == null) {
+                                                dropped = true
+                                                droppedSlots[i] = true
+                                            }
                                         }
                                     }
                                     if (returned) openSessionUntil[norm] = nowMs + 30_000
                                     if (dropped) {
-                                        // 关盖定格：把开盖期间最后看到的三值存下来
+                                        // 关盖定格：把开盖期间最后看到的三值存下来，掉的位随即冻结
                                         snapshotTriple(norm, incoming, prev)
+                                        for (i in 0..2) if (droppedSlots[i]) mask[i] = true
                                         openSessionUntil.remove(norm)
                                     } else if ((openSessionUntil[norm] ?: 0L) > nowMs) {
                                         // 只在开盖窗口内更新记录，平时佩戴不抓
@@ -1399,6 +1495,8 @@ class MiConnectModule : XposedModule() {
             val app = appContext ?: return
             val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
                 setPackage(ConfigBus.MODULE_PACKAGE)
+                setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
                 putExtra("token", ConfigBus.TOKEN)
                 putExtra("mac", mac)
                 putExtra("disc", true)
@@ -1441,6 +1539,8 @@ class MiConnectModule : XposedModule() {
             val app = appContext ?: return
             val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
                 setPackage(ConfigBus.MODULE_PACKAGE)
+                setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
                 putExtra("token", ConfigBus.TOKEN)
                 putExtra("mac", norm)
                 putExtra("triple", csv)
