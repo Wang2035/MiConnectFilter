@@ -1,10 +1,10 @@
-# 妙享快连过滤 · MiConnectFilter
+# 妙享连接 · MiConnectFilter
 
 [中文](#中文) | [English](#english)
 
 ## 中文
 
-LSPosed（Zygote）模块，过滤小米耳机「妙享快连」发现弹窗：只放行白名单里的耳机，其它小米耳机的弹窗一律拦截。在 KernelSU + LSPosed 环境下、澎湃 OS 3 / Android 16 与澎湃 OS 4 / Android 17 均实测可用。
+LSPosed（Zygote）模块，过滤小米耳机「妙享连接」发现弹窗：只放行白名单里的耳机，其它小米耳机的弹窗一律拦截。在 KernelSU + LSPosed 环境下、澎湃 OS 3 / Android 16 与澎湃 OS 4 / Android 17 均实测可用。
 
 包名：`io.github.wang2035.miconnectfilter`（v1.20 起由 com.miconnect.filter 改名，以满足 LSPosed 仓库的包名归属要求；旧包名版本需卸载后重装，白名单需重新添加。）
 
