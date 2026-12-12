@@ -25,6 +25,8 @@ fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex"
+# 构建失败不许旧包冒充新包：先删交付物，成功才 cp 回来
+rm -f "$PROJECT_ROOT/output/MiConnectFilter.apk"
 
 echo "=== 1. kotlinc ==="
 find "$SRC/java" -name "*.kt" > "$OUT/sources.txt"

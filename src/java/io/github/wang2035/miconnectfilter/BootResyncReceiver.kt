@@ -11,9 +11,11 @@ class BootResyncReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread {
             try {
-                // 稍等目标进程把广播接收器注册好再发，避免开机竞速丢配置
-                Thread.sleep(8000)
-                ConfSync.sync(context)
+                // 稍等目标进程把广播接收器注册好再发，避免开机竞速丢配置。
+                // goAsync 预算约 10 秒：等 1.5 秒 + sync 的 su 超时压到 6 秒，
+                // 总时长留足余量，不被系统掐掉；目标进程启动后也会主动拉取。
+                Thread.sleep(1500)
+                ConfSync.sync(context, suTimeoutSec = 6)
             } catch (_: Throwable) {
             } finally {
                 pending.finish()

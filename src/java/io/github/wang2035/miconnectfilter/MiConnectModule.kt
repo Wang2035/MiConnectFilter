@@ -46,23 +46,21 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * 妙享快连（LSPosed / libxposed API 101-102，Zygote 注入）。
  *
- * 作用域只有 com.miui.connectionshare 一个进程（scope.list 已限定，
- * onPackageReady 里再做一次硬校验，勾错也不会影响任何其它应用）。
+ * 作用域 5 个包（scope.list 限定）：com.xiaomi.bluetooth（实证弹窗宿主 +
+ * 电量捕获/通知卡补值，过滤六层全留）、com.milink.service（融合中心电量
+ * 显示侧 + 兜底过滤层）、com.xiaomi.mi_connect_service（兜底过滤层）、
+ * com.android.bluetooth（蓝牙栈，只留 startActivity 兜底）、com.mi.earphone
+ * （小米耳机 app，只做断联电量显示，过滤层不进；用户取消勾选则不注入，
+ * 模块侧也不对它发广播/重启，见 ConfSync.earphoneEnabled）。v2.0 起按进程
+ * 瘦身：窗口/广播/类发现等热路径或有害层只在宿主进程装。
  *
- * 拦截分三层，全部只在弹窗「呈现入口」动手，不拦扫描、不拦连接、不碰 MiLink：
- *  1) Context.startActivity / Activity.startActivity(ForResult)
- *     —— 快连弹窗 Activity 被拉起前判定，BLOCK 时根本不启动。
- *  2) NotificationManager.notify / notifyAsUser
- *     —— 只检查带设备信息的通知（extras 里的设备/MAC/名称），
- *        判定 BLOCK 才拦这一条；不是全局通知拦截，其它通知原样放行。
- *  3) Activity.onCreate 兜底
- *     —— 弹窗若绕过前两层（PendingIntent 直达等），创建后按其 Intent 再判一次，
- *        BLOCK 立即 finish()。已配对设备的开盖动画/降噪卡片走同一层，
- *        但判定里 bonded 永远优先放行，不会误伤。
+ * 过滤层（宿主进程六层）：startActivity、notify、Activity.onCreate、
+ * WindowManager addView、广播分发、运行时类发现（ScanCallback/fastconnect）。
+ * 判定严格白名单写死：不在名单的小米耳机弹窗都拦，包括已配对的；
+ * 非弹窗的已配对流程（开盖动画/降噪卡/流转）放行。
  *
- * 配置：/data/local/tmp/miconnectfilter.conf（设置页用 KernelSU/root 写入，
- * 实测可跨进程），本进程每秒最多重读一次，白名单/临时放行改完即时生效，
- * 不用重启 connectionshare。
+ * 配置三路：/data/local/tmp/miconnectfilter.conf 文件、CONFIG_SYNC 广播
+ * （带序号防旧覆盖新）、进程启动主动拉取 + 私有目录缓存。
  *
  * 不确定就放行：任何异常、提取不到设备信息、判定为 PASS 的，一律 proceed 原流程。
  */
@@ -85,6 +83,8 @@ class MiConnectModule : XposedModule() {
     @Volatile private var appContext: Context? = null
     @Volatile private var targetPackage: String = ""
     @Volatile private var configSource: String = "default"
+    /** 已接受的最大配置序号：迟到的旧广播（seq 更小）直接丢弃。 */
+    @Volatile private var lastConfigSeq = 0L
     @Volatile private var pullSent = false
     @Volatile private var lastPullMs = 0L
     @Volatile private var pullCount = 0
@@ -276,7 +276,10 @@ class MiConnectModule : XposedModule() {
             for ((key, ver) in config.bgMap) {
                 val ready = synchronized(bgLock) {
                     (bgLazyFrames["$key:$ver"] != null && bgBundleVer[key] == ver) ||
-                        (bgCache.containsKey(key) && bgCacheVer[key] == ver)
+                        (bgCache.containsKey(key) && bgCacheVer[key] == ver) ||
+                        // 失败闩锁新鲜期内不重拉：旧版每次配置广播都重下最大 256MB
+                        (key in bgMissing && bgCacheVer[key] == ver &&
+                            SystemClock.elapsedRealtime() - (bgMissingAt[key] ?: 0L) < 15_000L)
                 }
                 if (!ready) fetchBgBytes(ctx, key, ver)
             }
@@ -409,7 +412,8 @@ class MiConnectModule : XposedModule() {
                     } catch (_: Throwable) {}
                     lg("bg bundle fetched key=$key version=$version bytes=$dlTotal pkg=$targetPackage")
                 } else {
-                    bytes = if (dlOk && dlTotal > 0L) {
+                    // 非帧包整包进内存：128MB 封顶，超了当拉取失败，不爆宿主进程
+                    bytes = if (dlOk && dlTotal in 1..128L * 1024 * 1024) {
                         try { dlTmp.readBytes() } catch (_: Throwable) { null }
                     } else {
                         null
@@ -465,9 +469,9 @@ class MiConnectModule : XposedModule() {
                 // 别等到贴图时在主线程解码卡弹窗。
                 if (bytes != null && GifDecoder.isGif(bytes)) {
                     try {
-                        val frames = GifDecoder.thinFrames(
-                            GifDecoder.decode(bytes), 150_000_000L,
-                        )
+                        // 边解边按总像素预算抽稀（24M 像素≈96MB 位图），
+                        // 不先全量保留 120 帧再抽，宿主进程峰值内存可控
+                        val frames = GifDecoder.decode(bytes, maxTotalPx = 24_000_000L)
                         if (frames.size >= 2) {
                             val bitmaps = frames.map { f ->
                                 android.graphics.Bitmap.createBitmap(
@@ -541,6 +545,7 @@ class MiConnectModule : XposedModule() {
             while (en.hasMoreElements()) {
                 val e = en.nextElement()
                 if (e.name == "meta.txt") {
+                    if (e.size > 64 * 1024) continue
                     val text = zip.getInputStream(e).use { it.readBytes() }
                         .toString(Charsets.US_ASCII)
                     val m = Regex("fps=(\\d+)").find(text)
@@ -554,7 +559,7 @@ class MiConnectModule : XposedModule() {
                 try { zip.close() } catch (_: Throwable) {}
                 return null
             }
-            val first = zip.getEntry(names[0])?.let {
+            val first = zip.getEntry(names[0])?.takeIf { it.size in 1..16L * 1024 * 1024 }?.let {
                 zip.getInputStream(it).use { st -> st.readBytes() }
             }
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -883,31 +888,80 @@ class MiConnectModule : XposedModule() {
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         try {
-            if (!param.isFirstPackage) return
+            // v2.18：设置/耳机是可选作用域，进程里首个加载的包未必是它们
+            // 本身（设置主进程可能先加载其他包），旧门控 isFirstPackage 会
+            // 让详情页所在进程整串不装、installed 却从子进程发出，诊断看着
+            // 装上了实际详情进程没 hook。无关包直接返回且不占 hooked 名额，
+            // 可选作用域包不看 isFirstPackage、来了就装。
+            if (param.packageName !in HookApps.PACKAGES) return
+            val optionalPkg = param.packageName == Targets.SETTINGS ||
+                param.packageName == Targets.EARPHONE
+            if (!param.isFirstPackage && !optionalPkg) return
             if (hooked) return
             hooked = true
             targetPackage = param.packageName
             refreshConfig(force = true)
             ensureConfigBus()
             val cl = param.classLoader
+            // 逐个安装各自兜底：一处抛错不许整串 hook 全不装（审计真问题 7）
+            fun install(name: String, block: () -> Unit) {
+                try { block() } catch (t: Throwable) { lge("hook install failed: $name", t) }
+            }
             if (param.packageName == "com.xiaomi.bluetooth") {
-                hookSaveLastBattery(cl)
-                hookNotificationCancel(cl)
-                hookHeadsetCardText(cl)
-                hookCardPoster(cl)
+                install("saveLastBattery") { hookSaveLastBattery(cl) }
+                install("notificationCancel") { hookNotificationCancel(cl) }
+                install("headsetCardText") { hookHeadsetCardText(cl) }
+                install("cardPoster") { hookCardPoster(cl) }
+            }
+            if (param.packageName == "com.milink.service") {
+                // 设备融合中心断联电量：显示侧在设备互联进程
+                install("fusionBattery") { hookFusionBattery(cl) }
+            }
+            if (param.packageName == Targets.EARPHONE) {
+                // 小米耳机 app：只装断联电量显示 + 配置通道，过滤层绝不进。
+                // 用户在 LSPosed 取消勾选时本进程根本不会被注入，功能自然
+                // 完全不启用；模块侧的广播/重启也按作用域判定跳过它。
+                install("earphoneBattery") { hookEarphoneBattery(cl) }
+                install("applicationOnCreate") { hookApplicationOnCreate(cl) }
+                lg("earphone hooks installed enabled=${config.enabled} whitelist=${config.whitelist.size}")
+                return
+            }
+            if (param.packageName == Targets.SETTINGS) {
+                // 设置：只装蓝牙详情页断联电量 + 配置通道，过滤层绝不进，
+                // 不写蓝牙框架、不落任何文件。取消勾选时不注入、完全不启用。
+                install("settingsBattery") { hookSettingsBattery(cl) }
+                install("applicationOnCreate") { hookApplicationOnCreate(cl) }
+                lg("settings hooks installed enabled=${config.enabled} whitelist=${config.whitelist.size}")
+                return
             }
             if (param.packageName !in TARGETS) {
                 // 不在过滤目标内的进程：只留配置通道，过滤层不进
                 lg("battery-only hooks in ${param.packageName}")
                 return
             }
-            hookStartActivity(cl)
-            hookNotifications(cl)
-            hookActivityOnCreate(cl)
-            hookWindowManager(cl)
-            hookBroadcastDispatch(cl)
-            hookDiscoveredClasses(cl, param.packageName)
-            hookApplicationOnCreate(cl)
+            // 过滤层按进程瘦身（v2.0）：弹窗宿主已实证 com.xiaomi.bluetooth，
+            // 六层全留；其余进程只留便宜的兜底层，撤掉热路径/有害层——
+            // 窗口层每窗走视图树（融合中心界面里还会误贴背景）、广播层每条
+            // 广播都解析（蓝牙栈进程里拦投递可能伤栈本身）、类发现层枚举
+            // 全部 dex 且吞扫描结果（设备互联靠扫描发现设备，不能吞）。
+            // startActivity 三家都留：便宜，且 OS3 宿主若不同还能兜住弹窗入口。
+            install("startActivity") { hookStartActivity(cl) }
+            when (param.packageName) {
+                "com.xiaomi.bluetooth" -> {
+                    install("notifications") { hookNotifications(cl) }
+                    install("activityOnCreate") { hookActivityOnCreate(cl) }
+                    install("windowManager") { hookWindowManager(cl) }
+                    install("broadcastDispatch") { hookBroadcastDispatch(cl) }
+                    install("discoveredClasses") { hookDiscoveredClasses(cl, param.packageName) }
+                }
+                "com.milink.service", "com.xiaomi.mi_connect_service" -> {
+                    install("notifications") { hookNotifications(cl) }
+                    install("activityOnCreate") { hookActivityOnCreate(cl) }
+                }
+                // com.android.bluetooth（蓝牙栈）：只留 startActivity 兜底，
+                // 通知/onCreate 是栈内部界面（配对弹窗误伤风险），其余三层同上撤掉
+            }
+            install("applicationOnCreate") { hookApplicationOnCreate(cl) }
             lg("hooks installed in ${param.packageName} enabled=${config.enabled} whitelist=${config.whitelist.size}")
             log("init", null, "hooks installed enabled=${config.enabled} wl=${config.whitelist.size}")
         } catch (t: Throwable) {
@@ -926,6 +980,27 @@ class MiConnectModule : XposedModule() {
         val bus = busConfig
         if (bus != null) {
             config = bus
+            // 文件序号比广播新（广播漏了某次同步）：以文件为准并回填 bus，
+            // 不让进程内旧配置永久压过更新的文件
+            if (CONF_FILE.canRead()) {
+                val f = FilterConfig.load(CONF_FILE)
+                if (f.seq > bus.seq) {
+                    // battery3 本地优先同广播接收：文件是设置页存货，可能比本进程旧
+                    val merged = if (targetPackage == "com.xiaomi.bluetooth" &&
+                        config.battery3.isNotEmpty()
+                    ) {
+                        val m = LinkedHashMap(f.battery3)
+                        for ((k, v) in config.battery3) m[k] = v
+                        f.copy(battery3 = m)
+                    } else {
+                        f
+                    }
+                    busConfig = merged
+                    config = merged
+                    configSource = "file-newer"
+                    lastConfigSeq = maxOf(lastConfigSeq, f.seq)
+                }
+            }
             maybeCleanupBg()
             return
         }
@@ -935,6 +1010,7 @@ class MiConnectModule : XposedModule() {
         if (CONF_FILE.canRead()) {
             config = f
             configSource = "file"
+            lastConfigSeq = maxOf(lastConfigSeq, f.seq)
         }
         maybeCleanupBg()
     }
@@ -947,6 +1023,7 @@ class MiConnectModule : XposedModule() {
      * 配置没变时零开销（快照比对后直接返回）。
      */
     private fun maybeCleanupBg() {
+        if (targetPackage == Targets.EARPHONE || targetPackage == Targets.SETTINGS) return // 可选作用域不碰背景缓存文件
         val ctx = appContext ?: return
         val current = config.bgMap
         if (lastCleanedBgMap == current) return
@@ -1040,22 +1117,35 @@ class MiConnectModule : XposedModule() {
         if (busRegistered) return
         try {
             appContext = app
+            // 小米耳机 app 不落任何文件（用户取消勾选后不留残留）：不读/不写
+            // 私有配置缓存、不预热背景，配置每次启动靠拉取+广播拿。
+            val noResidue = targetPackage == Targets.EARPHONE || targetPackage == Targets.SETTINGS
             // 先读本应用私有目录里的上次配置缓存（该域自己可读写，不受 /data/local/tmp 的 SELinux 限制）
-            try {
+            if (!noResidue) try {
                 val cacheFile = File(app.filesDir, "miconnectfilter.conf")
                 if (cacheFile.canRead()) {
                     busConfig = FilterConfig.load(cacheFile)
                     config = busConfig!!
                     configSource = "cache"
+                    lastConfigSeq = maxOf(lastConfigSeq, config.seq)
                     lg("config from private cache: enabled=${config.enabled} wl=${config.whitelist.size} bypass_until=${config.bypassUntilMs}")
                 }
             } catch (_: Throwable) {}
-            if (config.bgMap.isNotEmpty()) prewarmBg(app)
+            if (!noResidue && config.bgMap.isNotEmpty()) prewarmBg(app)
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     try {
                         if (intent == null) return
                         if (intent.getStringExtra("token") != ConfigBus.TOKEN) return
+                        // 发送方 UID 校验：只认设置页（模块包）/system/root（su 跑 am 的冗余通道），
+                        // 防任意应用伪造配置广播关拦截、清空白名单（token 是公开的）
+                        val senderCtx = ctx ?: appContext
+                        if (senderCtx != null &&
+                            !SenderGuard.broadcastSenderOk(senderCtx, this, listOf(ConfigBus.MODULE_PACKAGE))
+                        ) {
+                            lg("config broadcast rejected: sender uid not allowed")
+                            return
+                        }
                         val cfg = FilterConfig.of(
                             enabled = intent.getBooleanExtra("enabled", true),
                             whitelistCsv = intent.getStringExtra("whitelist") ?: "",
@@ -1063,21 +1153,34 @@ class MiConnectModule : XposedModule() {
                             debug = intent.getBooleanExtra("debug", false),
                             bgMapCsv = intent.getStringExtra("bg_map") ?: "",
                             bgOptsCsv = intent.getStringExtra("bg_opts") ?: "",
-                            fontColor = intent.getIntExtra("font_color", 0),
-                            batteryCsv = intent.getStringExtra("battery") ?: "",
                             batterySync = intent.getBooleanExtra("battery_sync", true),
                             battery3Csv = intent.getStringExtra("battery3") ?: "",
                             batteryKeep = intent.getBooleanExtra("battery_keep", true),
+                            seq = intent.getLongExtra("seq", 0L),
+                            conn3Csv = intent.getStringExtra("conn3") ?: "",
                         )
+                        // 序号守卫：广播与 am 两条通道到达顺序不定，迟到的旧配置
+                        // 不许覆盖新配置（seq=0 是旧版无序号，照常接受）
+                        if (cfg.seq in 1 until lastConfigSeq) {
+                            lg("config broadcast stale seq=${cfg.seq} < $lastConfigSeq, dropped")
+                            return
+                        }
+                        if (cfg.seq > lastConfigSeq) lastConfigSeq = cfg.seq
                         // battery3 本地优先：进程里的记录是事件驱动实时更新的，设置页
                         // 渲染的却是它落盘里的存货——实证：进程已抓到 (60,65,90) 时，
                         // 设置页 conf 里仍是旧的 (95,95,90)。整表照收会把记录回滚成
                         // 旧值，断联久了只要来一次同步或进程重启，补值就变回旧数。
                         // 本地与收到的不同时以本地为准，并回传一份让设置页落盘愈合。
+                        // 但愈合只许在抓电量的 com.xiaomi.bluetooth 进程做：
+                        // 其他目标进程手里是旧值，它们回传旧值、蓝牙进程回传新值，
+                        // 设置页每次值变就全量重播配置，乒乓成广播风暴，AMS 直接
+                        // 杀发送进程（2026-12-12 实证：「蓝牙/设备互联出现异常」，
+                        // 队列里积了 6264 条 BATTERY_SYNC）。非蓝牙进程直接接受
+                        // 设置页的值，不合并、不回传。
                         var mergedCfg = cfg
                         try {
                             val local3 = config.battery3
-                            if (local3.isNotEmpty()) {
+                            if (targetPackage == "com.xiaomi.bluetooth" && local3.isNotEmpty()) {
                                 val merged = LinkedHashMap(cfg.battery3)
                                 val diffMacs = ArrayList<String>()
                                 for ((k, v) in local3) {
@@ -1097,17 +1200,23 @@ class MiConnectModule : XposedModule() {
                                 }
                             }
                         } catch (_: Throwable) {}
+                        // 权威连接态按时间戳合并：本进程（蓝牙进程）刚上报的
+                        // 状态可能比广播里这份新，不许被旧广播盖回去
+                        mergedCfg = mergedCfg.copy(
+                            conn3 = FilterConfig.mergeConn3(config.conn3, mergedCfg.conn3),
+                        )
                         busConfig = mergedCfg
                         config = mergedCfg
                         configSource = "broadcast"
                         lg("config via broadcast: enabled=${mergedCfg.enabled} wl=${mergedCfg.whitelist.size} bypass_until=${mergedCfg.bypassUntilMs} battery3=${mergedCfg.battery3}")
                         log("CONFIG", null, "via broadcast bypass_until=${cfg.bypassUntilMs} wl=${cfg.whitelist.size}")
                         // 落盘到目标应用私有目录，下次该进程重启直接读缓存，不依赖谁再发广播
-                        try {
+                        // （耳机 app 例外：不落文件，取消勾选不留残留）
+                        if (targetPackage != Targets.EARPHONE && targetPackage != Targets.SETTINGS) try {
                             val ctx = appContext
                             if (ctx != null) {
                                 File(ctx.filesDir, "miconnectfilter.conf").writeText(
-                                    FilterConfig.render(cfg.enabled, cfg.whitelist, cfg.bypassUntilMs, cfg.debug, cfg.bgMap, cfg.bgOpts, cfg.fontColor, cfg.battery, cfg.batterySync, mergedCfg.battery3, cfg.batteryKeep),
+                                    FilterConfig.render(cfg.enabled, cfg.whitelist, cfg.bypassUntilMs, cfg.debug, cfg.bgMap, cfg.bgOpts, cfg.batterySync, mergedCfg.battery3, cfg.batteryKeep, cfg.seq, mergedCfg.conn3),
                                 )
                             }
                         } catch (_: Throwable) {}
@@ -1124,7 +1233,9 @@ class MiConnectModule : XposedModule() {
                             }
                         }
                         maybeCleanupBg()
-                        if (cfg.bgMap.isNotEmpty()) appContext?.let { prewarmBg(it) }
+                        if (targetPackage != Targets.EARPHONE && targetPackage != Targets.SETTINGS && cfg.bgMap.isNotEmpty()) {
+                            appContext?.let { prewarmBg(it) }
+                        }
                     } catch (_: Throwable) {}
                 }
             }
@@ -1167,9 +1278,10 @@ class MiConnectModule : XposedModule() {
      */
     private fun maybeRePull() {
         if (!busRegistered) return
-        // 已拿到配置（广播推送或私有缓存）就不再周期拉取：变更都靠广播即时推送，
-        // 周期拉取只会每分钟把设置页进程唤醒一次（省电）。还没配置的进程才继续拉。
-        if (busConfig != null) return
+        // 已拿到广播配置就不再周期拉取（变更靠广播推送，省电）；只有私有缓存
+        // 或还没配置的进程继续拉——首次 pull 失败/被去重吞掉时靠它自愈，
+        // 旧版 busConfig 非空就停，缓存是旧开关时永远纠正不过来。
+        if (configSource == "broadcast" || configSource == "file-newer") return
         // 一直拿不到配置的进程最多拉 12 次（约 12 分钟）就停，
         // 别每分钟唤醒一次设置页进程没完没了（省电）
         if (pullCount >= 12) return
@@ -1197,7 +1309,14 @@ class MiConnectModule : XposedModule() {
 
     @Volatile private var lastDecideRefreshMs = 0L
 
-    private fun decide(probe: Probe, site: String): Decision {
+    private fun decide(probe: Probe, site: String): Decision =
+        decideInternal(probe, site, source = false).first
+
+    /** 源头层判定（广播/扫描/fastconnect 触发）：只拦能确认的陌生耳机，见 FilterCore。 */
+    private fun decideSource(probe: Probe, site: String): Pair<Decision, String> =
+        decideInternal(probe, site, source = true)
+
+    private fun decideInternal(probe: Probe, site: String, source: Boolean): Pair<Decision, String> {
         // 配置靠广播推送即时更新；判定路径里的 refresh 只是兜底愈合，5 秒节流，
         // 避免蓝牙广播密集时每个广播都跑一遍配置读取（省电）。
         val nowRt = SystemClock.elapsedRealtime()
@@ -1206,7 +1325,11 @@ class MiConnectModule : XposedModule() {
             refreshConfig()
         }
         remember(probe)
-        val (d, reason) = FilterCore.decideWithReason(config, probe, System.currentTimeMillis())
+        val (d, reason) = if (source) {
+            FilterCore.decideSourceWithReason(config, probe, System.currentTimeMillis())
+        } else {
+            FilterCore.decideWithReason(config, probe, System.currentTimeMillis())
+        }
         // 弹窗事件全量采集（带设备信息的才记）：进程/入口/设备/判定/原因/当时配置，
         // 同一条 5 秒去重。排查时看导出的 logcat 即可，不用猜。
         val hasDevice = probe.mac != null || probe.deviceName != null || probe.xiaomiEarbud
@@ -1214,18 +1337,21 @@ class MiConnectModule : XposedModule() {
             val key = "$site|${probe.mac}|${probe.deviceName}|$d"
             val now = System.currentTimeMillis()
             val last = lastEvent[key] ?: 0L
-            if (now - last > 5000) {
+            // BLOCK 不节流：拦截是排查关键证据，节流会把误拦记录吞掉
+            // （广播层误拦自家弹窗时诊断里什么都看不到就是这么来的）
+            if (d == Decision.BLOCK || now - last > 5000) {
                 lastEvent[key] = now
                 lg(
                     "EVT pkg=$targetPackage src=$configSource site=$site decision=$d reason=$reason " +
-                        "mac=${probe.mac} name=${probe.deviceName} bonded=${probe.bonded} xiaomi=${probe.xiaomiEarbud} " +
+                        "mac=${probe.mac} allMacs=${probe.allMacs} cand=${probe.macCandidates} " +
+                        "name=${probe.deviceName} bonded=${probe.bonded} xiaomi=${probe.xiaomiEarbud} " +
                         "popup=${probe.popupContext} cfg(enabled=${config.enabled}," +
                         "wl=${config.whitelist.size},bypass_until=${config.bypassUntilMs})",
                 )
                 log("EVT-$d", probe, "site=$site reason=$reason src=$configSource")
             }
         }
-        return d
+        return d to reason
     }
 
     /** 诊断日志总闸：关着时模块零输出——logcat 与日志文件都不写（用户要求）。 */
@@ -1254,14 +1380,22 @@ class MiConnectModule : XposedModule() {
 
     // ------------------------------------------------------------ helpers
 
+    /** hook 某类的全部匹配方法，返回实际装上的个数（类找不到/枚举抛错返回 0）。
+     *  declaredMethods 本身也在 try 里：一处抛错不许整串全不装。 */
     private fun hookAll(cl: ClassLoader, className: String, methodFilter: (Method) -> Boolean,
-                        hooker: (Method) -> XposedInterface.Hooker) {
-        val cls = try { Class.forName(className, false, cl) } catch (_: Throwable) { return }
-        for (m in cls.declaredMethods) {
+                        hooker: (Method) -> XposedInterface.Hooker): Int {
+        val cls = try { Class.forName(className, false, cl) } catch (_: Throwable) { return 0 }
+        val methods = try { cls.declaredMethods } catch (_: Throwable) { return 0 }
+        var installed = 0
+        for (m in methods) {
             try {
-                if (methodFilter(m)) hook(m).intercept(hooker(m))
+                if (methodFilter(m)) {
+                    hook(m).intercept(hooker(m))
+                    installed++
+                }
             } catch (_: Throwable) {}
         }
+        return installed
     }
 
     private fun intentArg(args: List<Any?>): Intent? =
@@ -1276,19 +1410,73 @@ class MiConnectModule : XposedModule() {
     // 设备的清除调用，写入原样放行：不轮询、不自存、零额外功耗。
     // 受 config.batterySync 控制，关了不拦（系统恢复原样删除）。
 
-    /** 设备当前是否处于连接态（BluetoothAdapter.getConnectionState 是隐藏 API，反射调）。
-     *  拿不到就返回 null，调用方按未知处理。 */
-    private fun deviceConnected(dev: BluetoothDevice?): Boolean? {
-        if (dev == null) return null
-        return try {
-            val ctx = appContext ?: return null
-            val mgr = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager ?: return null
-            val adapter = mgr.adapter ?: return null
-            val m = adapter.javaClass.getMethod("getConnectionState", BluetoothDevice::class.java)
-            val state = (m.invoke(adapter, dev) as? Int) ?: return null
-            state == 2 // BluetoothProfile.STATE_CONNECTED
+    /** 设备当前是否处于连接态。v2.12 真机实证：单靠隐藏 API
+     *  BluetoothAdapter.getConnectionState(BluetoothDevice) 在设置进程
+     *  恒拿不到值（frameworkConn=null、connSrc=unknown，全断联不补），
+     *  改多策略逐个试、任一拿到结论即返回，诊断带来源与失败原因：
+     *  ① BluetoothDevice.isConnected 隐藏 API 反射（设备级）
+     *  ② BluetoothAdapter.getConnectionState(dev) 隐藏 API（设备级）
+     *  ③ BluetoothManager.getConnectedDevices(profile) 公开 API 逐
+     *     profile 查名单（在名单=true；各 profile 名单都拿到且不在=false）
+     *  ④ adapter.getProfileConnectionState 全 profile 断开=false（适配器级
+     *     只能证伪，不能证实是这台）
+     *  连接中/断开中算未知（防连接瞬间误补误标）。 */
+    private fun deviceConnectedDetail(dev: BluetoothDevice?): Pair<Boolean?, String> {
+        if (dev == null) return null to "no-device"
+        val fails = ArrayList<String>()
+        // ① 设备级隐藏 API
+        try {
+            val m = dev.javaClass.getMethod("isConnected")
+            (m.invoke(dev) as? Boolean)?.let { return it to "framework-device" }
+            fails.add("isConnected-null")
+        } catch (t: Throwable) { fails.add("isConnected:${t.javaClass.simpleName}") }
+        val ctx = appContext
+        val mgr = try {
+            ctx?.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
         } catch (_: Throwable) { null }
+        val adapter = try { mgr?.adapter } catch (_: Throwable) { null }
+        if (mgr == null || adapter == null) return null to "unknown:no-adapter ${fails.joinToString(",")}"
+        // ② 适配器设备级隐藏 API
+        try {
+            val m = adapter.javaClass.getMethod("getConnectionState", BluetoothDevice::class.java)
+            val state = m.invoke(adapter, dev) as? Int
+            when (state) {
+                2 -> return true to "framework-adapter"
+                0 -> return false to "framework-adapter"
+                null -> fails.add("adapterState-null")
+                else -> return null to "unknown:adapterState=$state"
+            }
+        } catch (t: Throwable) { fails.add("adapterState:${t.javaClass.simpleName}") }
+        // ③ 公开 API 逐 profile 已连接名单
+        val mac = try { dev.address } catch (_: Throwable) { null }
+        val profiles = intArrayOf(1, 2, 4, 5, 6, 7, 9, 21, 22) // HEADSET/A2DP/HID/PAN/PBAP/GATT/MAP/HEARING_AID/LE_AUDIO
+        var listsOk = 0
+        for (profile in profiles) {
+            try {
+                val list = mgr.getConnectedDevices(profile) ?: continue
+                listsOk++
+                if (mac != null && list.any { try { it.address == mac } catch (_: Throwable) { false } }) {
+                    return true to "profile-list:$profile"
+                }
+            } catch (t: Throwable) { fails.add("profileList$profile:${t.javaClass.simpleName}") }
+        }
+        if (listsOk > 0 && mac != null) return false to "profile-list-absent"
+        // ④ 全 profile 断开证伪
+        try {
+            var sawState = false
+            var anyActive = false
+            for (profile in profiles) {
+                val st = adapter.getProfileConnectionState(profile)
+                sawState = true
+                if (st != 0) { anyActive = true; break }
+            }
+            if (sawState && !anyActive) return false to "profile-all-disconnected"
+        } catch (t: Throwable) { fails.add("profileState:${t.javaClass.simpleName}") }
+        return null to "unknown:${fails.joinToString(",")}"
     }
+
+    private fun deviceConnected(dev: BluetoothDevice?): Boolean? =
+        deviceConnectedDetail(dev).first
 
     private fun hookSaveLastBattery(cl: ClassLoader) {
         hookAll(cl, "com.android.bluetooth.ble.app.headset.FragmentHandler",
@@ -1314,7 +1502,9 @@ class MiConnectModule : XposedModule() {
                                     if (deviceConnected(devW) == false && !inOpenW && !seenAnyValid) {
                                         lg("batt write skipped disconnected $normW str=$strW")
                                     } else {
-                                        val numsW = strW.split(',').mapNotNull { it.trim().toIntOrNull()?.and(0x7F) }
+                                        val rawW = strW.split(',').mapNotNull { it.trim().toIntOrNull() }
+                                        if (rawW.size == 3) reportConnState(normW, rawW.toIntArray())
+                                        val numsW = rawW.map { it.and(0x7F) }
                                         if (numsW.size == 3 && numsW.all { it in 0..100 }) {
                                             val csvW = frozenCsv(normW, numsW)
                                             if (csvW != null) reportTriple(normW, csvW)
@@ -1325,7 +1515,8 @@ class MiConnectModule : XposedModule() {
                                     }
                                 }
                             }
-                            if (config.batterySync && config.batteryKeep && chain.args.getOrNull(2) == true) {
+                            if (BatteryKeepGate.vetoCacheClear(config.batterySync, config.batteryKeep) &&
+                                chain.args.getOrNull(2) == true) {
                                 val dev = chain.args.getOrNull(1) as? BluetoothDevice
                                 val mac = try { dev?.address } catch (_: Throwable) { null }
                                 val norm = MacUtil.normalize(mac)
@@ -1333,8 +1524,8 @@ class MiConnectModule : XposedModule() {
                                     lg("battery cache clear vetoed for $norm")
                                     // 整机断开瞬间：把卡上最后显示的三值存下来（比缓存新）
                                     snapshotTriple(norm, null, lastSeenTriple[norm])
-                                    val fm = frozenMask(norm)
-                                    for (i in 0..2) fm[i] = true
+                                    reportConnState(norm, intArrayOf(255, 255, 255))
+                                    frozenMask(norm).set(0b111)
                                     reportDisconnect(norm)
                                     return null
                                 }
@@ -1356,29 +1547,54 @@ class MiConnectModule : XposedModule() {
     // 三值（只在内存，不落盘、不广播、不耗电），只在断开事件把它存下来：
     // 某只耳机刚回盒（卡重发时该位由有效变失效）或整机断开（清除被拦下时）。
 
-    private val lastSeenTriple = HashMap<String, IntArray>()
+    // 以下三张表被缓存写入/卡片/快照等 hook 在不同线程并发读写，必须用并发表
+    private val lastSeenTriple = ConcurrentHashMap<String, IntArray>()
 
     /** 开盖窗口（毫秒，elapsedRealtime）：某位耳机/盒从断开变回连接（开盖）
      *  时开窗 30 秒，窗口内卡重发的新值才并入记录；平时佩戴不抓。 */
-    private val openSessionUntil = HashMap<String, Long>()
+    private val openSessionUntil = ConcurrentHashMap<String, Long>()
 
     /** 已断开的位（左/右/盒）冻结：断开瞬间的值定格，之后系统缓存里
      *  再写入的新值（比如回盒耳机在盒里充电、电量涨了）不许覆盖，
      *  否则断联很久后显示的就不是断开时的电量了。该位重新连上才解冻。 */
-    private val frozenSlots = HashMap<String, BooleanArray>()
+    /** 冻结位掩码（bit i = 第 i 位冻结，槽序左/右/盒）：AtomicInteger 保证
+     *  跨线程元素级可见性，旧版 BooleanArray 元素写没有可见性保证。 */
+    private val frozenSlots = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
 
-    private fun frozenMask(mac: String): BooleanArray =
-        frozenSlots.getOrPut(mac) { BooleanArray(3) }
+    /** 融合中心最近一次补值（设备互联进程内）：视图层据此给补的槽缀「断」。
+     *  l/r/b 是补值后卡片最终显示的三值，filledMask 记哪几槽是补的
+     *  （bit0=盒 bit1=左 bit2=右，与 FusionBatteryFill 一致）。
+     *  只记最近一份、5 秒有效；数值对不上或过期就不标，宁可漏标不误标。 */
+    private data class FusionSub(
+        val mac: String, val l: Int, val r: Int, val b: Int,
+        val filledMask: Int, val atMs: Long,
+    )
+    @Volatile private var fusionSub: FusionSub? = null
+
+    private fun frozenMask(mac: String): java.util.concurrent.atomic.AtomicInteger {
+        frozenSlots[mac]?.let { return it }
+        val fresh = java.util.concurrent.atomic.AtomicInteger(0)
+        // putIfAbsent 保证并发首访拿到的是同一份掩码，不会各改各的丢冻结位
+        return frozenSlots.putIfAbsent(mac, fresh) ?: fresh
+    }
+
+    private fun setFrozen(mask: java.util.concurrent.atomic.AtomicInteger, i: Int, on: Boolean) {
+        while (true) {
+            val cur = mask.get()
+            val next = if (on) cur or (1 shl i) else cur and (1 shl i).inv()
+            if (cur == next || mask.compareAndSet(cur, next)) return
+        }
+    }
 
     /** 缓存写入进记录前过一遍冻结表：冻结的位用记录里的旧值顶替；
      *  顶替后与记录完全一致（没有未冻结的位变化）就返回 null 不写。 */
     private fun frozenCsv(mac: String, nums: List<Int>): String? {
-        val mask = frozenSlots[mac] ?: return nums.joinToString(",")
-        if (mask.none { it }) return nums.joinToString(",")
+        val mask = frozenSlots[mac]?.get() ?: return nums.joinToString(",")
+        if (mask == 0) return nums.joinToString(",")
         val base = parseTripleCsv(config.battery3For(mac)) ?: readCachedTriple(mac)
             ?: return nums.joinToString(",")
         val baseArr = intArrayOf(base.first, base.second, base.third)
-        val out = IntArray(3) { i -> if (mask[i]) baseArr[i] else nums[i] }
+        val out = IntArray(3) { i -> if (mask and (1 shl i) != 0) baseArr[i] else nums[i] }
         val csv = out.joinToString(",")
         return if (csv == baseArr.joinToString(",")) null else csv
     }
@@ -1422,7 +1638,7 @@ class MiConnectModule : XposedModule() {
         var changed = false
         for (i in 0..2) {
             val v = slotVal(arr[i])
-            val frozen = frozenSlots[mac]?.get(i) == true
+            val frozen = (frozenSlots[mac]?.get() ?: 0) and (1 shl i) != 0
             if (v != null && !frozen && v != baseArr[i]) { out[i] = v; changed = true } else out[i] = baseArr[i]
         }
         if (changed) reportTriple(mac, out.joinToString(","))
@@ -1453,12 +1669,14 @@ class MiConnectModule : XposedModule() {
                                     val droppedSlots = BooleanArray(3)
                                     if (prev == null) {
                                         // 进程刚起来时先按当前帖定冻结表：帖里缺的位就是已断开的位
-                                        for (i in 0..2) mask[i] = slotVal(incoming[i]) == null
+                                        var bits = 0
+                                        for (i in 0..2) if (slotVal(incoming[i]) == null) bits = bits or (1 shl i)
+                                        mask.set(bits)
                                     } else {
                                         for (i in 0..2) {
                                             if (slotVal(prev[i]) == null && slotVal(incoming[i]) != null) {
                                                 returned = true
-                                                mask[i] = false // 重新连上，解冻
+                                                setFrozen(mask, i, false) // 重新连上，解冻
                                             }
                                             if (slotVal(prev[i]) != null && slotVal(incoming[i]) == null) {
                                                 dropped = true
@@ -1470,13 +1688,14 @@ class MiConnectModule : XposedModule() {
                                     if (dropped) {
                                         // 关盖定格：把开盖期间最后看到的三值存下来，掉的位随即冻结
                                         snapshotTriple(norm, incoming, prev)
-                                        for (i in 0..2) if (droppedSlots[i]) mask[i] = true
+                                        for (i in 0..2) if (droppedSlots[i]) setFrozen(mask, i, true)
                                         openSessionUntil.remove(norm)
                                     } else if ((openSessionUntil[norm] ?: 0L) > nowMs) {
                                         // 只在开盖窗口内更新记录，平时佩戴不抓
                                         mergeValidSlots(norm, incoming)
                                     }
                                     lastSeenTriple[norm] = incoming.copyOf()
+                                    reportConnState(norm, incoming)
                                 }
                             }
                         } catch (_: Throwable) {}
@@ -1488,9 +1707,13 @@ class MiConnectModule : XposedModule() {
 
     private val lastTripleSent = HashMap<String, String>()
 
-    /** 断联信号（扩展进程拦下缓存清除时发出）：设置页收到后强制同步一轮，
-     *  蓝牙栈进程据此检查框架存电表、被清掉就重写，治断开清理绕过拦截的情况。 */
-    private fun reportDisconnect(mac: String) {
+    /** 电量回传限速闸门：同设备两次 BATTERY_SYNC 至少间隔 5 秒，窗口内只留最新值排队补发。
+     *  2026-12-12 广播风暴的第二重保险（第一重是愈合只在蓝牙进程做）。 */
+    private val batteryBcGate = BatteryBcGate(5_000L)
+    private val batteryBcFlushing = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 真正发一条 BATTERY_SYNC 广播（限速判定在闸门里做完）。 */
+    private fun sendBatteryBc(mac: String, csv: String?, disc: Boolean, connCsv: String? = null) {
         try {
             val app = appContext ?: return
             val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
@@ -1499,11 +1722,87 @@ class MiConnectModule : XposedModule() {
                 addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
                 putExtra("token", ConfigBus.TOKEN)
                 putExtra("mac", mac)
-                putExtra("disc", true)
+                if (csv != null) putExtra("triple", csv)
+                if (disc) putExtra("disc", true)
+                if (connCsv != null) putExtra("conn3", connCsv)
             }
             app.sendBroadcast(intent)
-            lg("battery disconnect reported $mac")
+            lg("battery bc sent $mac csv=$csv disc=$disc conn3=$connCsv")
         } catch (_: Throwable) {}
+    }
+
+    /** 排队项补发线程：有排队才起，排空自停；不常驻、不轮询业务。 */
+    private fun ensureBatteryBcFlush() {
+        if (!batteryBcFlushing.compareAndSet(false, true)) return
+        Thread {
+            try {
+                while (batteryBcGate.hasPending()) {
+                    Thread.sleep(1_000L)
+                    for ((mac, csv, disc) in batteryBcGate.drain(System.currentTimeMillis())) {
+                        sendBatteryBc(mac, csv, disc)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                batteryBcFlushing.set(false)
+                // 关门瞬间新排进来的别丢：再看一眼，有就重启一轮
+                if (batteryBcGate.hasPending()) ensureBatteryBcFlush()
+            }
+        }.apply { isDaemon = true; name = "mcf-battery-bc" }.start()
+    }
+
+    private val lastConnSent = HashMap<String, Pair<String, Long>>()
+
+    /**
+     * 权威连接态上报（v2.14，蓝牙进程）：卡帖/缓存写入的原始三值
+     * （255=该部位断开）即各槽真实/无效的权威证据。设置/融合/耳机
+     * 只看自己数据会把右耳连着误判全断联；状态经设置页随配置广播
+     * 下发，三处判定部分连接优先用它。事件驱动上报（卡帖/写入/断开
+     * 事件），同值去重、最小间隔 2 秒防刷，60 秒没发过允许刷新时间戳
+     * 防新鲜度过期。本地 config 同步更新，不等广播回来。
+     */
+    private fun reportConnState(mac: String, rawLrb: IntArray) {
+        try {
+            if (!config.batterySync || rawLrb.size != 3) return
+            val slots = IntArray(3) { i -> slotVal(rawLrb[i]) ?: -1 }
+            val csv = slots.joinToString(",")
+            val now = System.currentTimeMillis()
+            // 本轮会话 seen 累积（v2.22）：以本地 config 里上一状态为据
+            // （上报时同步更新本地，不等广播回来）；真实槽掩码 bit0=盒
+            // bit1=左 bit2=右，slots 序为左/右/盒
+            val realMask = (if (slots[2] in 0..100) 1 else 0) or
+                (if (slots[0] in 0..100) 2 else 0) or
+                (if (slots[1] in 0..100) 4 else 0)
+            val seen = ConnAuthority.nextSeen(config.conn3For(mac), realMask)
+            val dedupeKey = "$csv|$seen"
+            synchronized(lastConnSent) {
+                val prev = lastConnSent[mac]
+                if (prev != null && prev.first == dedupeKey && now - prev.second < 60_000L) return
+                lastConnSent[mac] = dedupeKey to now
+            }
+            val connCsv = "$csv,$now,$seen"
+            val key = MacUtil.keyOf(mac)
+            if (key != null) {
+                val next = LinkedHashMap(config.conn3)
+                next[key] = connCsv
+                config = config.copy(conn3 = next)
+                busConfig?.let { bc -> busConfig = bc.copy(conn3 = next) }
+            }
+            sendBatteryBc(mac, null, false, connCsv)
+            lg("conn state report $mac $connCsv")
+        } catch (_: Throwable) {}
+    }
+
+    /** 断联信号（扩展进程拦下缓存清除时发出）：设置页收到后强制同步一轮，
+     *  蓝牙栈进程据此检查框架存电表、被清掉就重写，治断开清理绕过拦截的情况。 */
+    private fun reportDisconnect(mac: String) {
+        if (batteryBcGate.offerDisc(mac, System.currentTimeMillis())) {
+            sendBatteryBc(mac, null, true)
+            lg("battery disconnect reported $mac")
+        } else {
+            ensureBatteryBcFlush()
+            lg("battery disconnect queued (rate limit) $mac")
+        }
     }
 
     /** 耳机服务写入缓存的三值回传设置页落盘，再经配置通道同步到蓝牙栈进程写进框架。 */
@@ -1527,26 +1826,47 @@ class MiConnectModule : XposedModule() {
                 val next = LinkedHashMap(config.battery3)
                 next[key] = csv
                 config = config.copy(battery3 = next)
+                // busConfig 同步更新：refreshConfig 会周期性把 config 刷回 busConfig，
+                // 只更新 config 的话新三值在下一轮配置广播到达前会被旧值盖回去
+                busConfig?.let { bc ->
+                    if (bc.battery3[key] != csv) {
+                        val nb = LinkedHashMap(bc.battery3)
+                        nb[key] = csv
+                        busConfig = bc.copy(battery3 = nb)
+                    }
+                }
             } catch (_: Throwable) {}
         }
+        // 新三值同步落私有缓存：蓝牙进程在配置广播到达前被杀，重启后读到的
+        // 还是新值，愈合不会把旧值当本地优先回传（「久断联变 95」残余路径）
+        if (key != null && !localHas) persistPrivateCache()
         synchronized(lastTripleSent) {
             // 跳过广播的条件：这份值发过、且本地配置也确实是它。
             // 本地刚被覆盖回旧值时必须重发，让设置页那边也愈合。
             if (lastTripleSent[norm] == csv && localHas) return
             lastTripleSent[norm] = csv
         }
-        try {
-            val app = appContext ?: return
-            val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
-                setPackage(ConfigBus.MODULE_PACKAGE)
-                setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
-                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
-                putExtra("token", ConfigBus.TOKEN)
-                putExtra("mac", norm)
-                putExtra("triple", csv)
-            }
-            app.sendBroadcast(intent)
+        val toSend = batteryBcGate.offerTriple(norm, csv, System.currentTimeMillis())
+        if (toSend != null) {
+            sendBatteryBc(norm, toSend, false)
             lg("battery3 report $norm=$csv")
+        } else {
+            ensureBatteryBcFlush()
+            lg("battery3 report queued (rate limit) $norm=$csv")
+        }
+    }
+
+    /** 把当前内存配置写进本应用私有目录缓存（与广播接收落盘同格式）。 */
+    private fun persistPrivateCache() {
+        try {
+            val ctx = appContext ?: return
+            val c = config
+            File(ctx.filesDir, "miconnectfilter.conf").writeText(
+                FilterConfig.render(
+                    c.enabled, c.whitelist, c.bypassUntilMs, c.debug, c.bgMap,
+                    c.bgOpts, c.batterySync, c.battery3, c.batteryKeep, c.seq, c.conn3,
+                ),
+            )
         } catch (_: Throwable) {}
     }
 
@@ -1554,8 +1874,8 @@ class MiConnectModule : XposedModule() {
     //
     // 框架的存电表只有数值、没有「断联时」标记位，标明只能落在显示层：
     // 1) 断开瞬间的那条提示（灵动岛/焦点通知）：正文后拼上断联时三值；
-    // 2) 设置蓝牙列表页（需用户把 com.android.settings 加进作用域）：设备已断开、
-    //    但框架里还留着它的三值时，在该设备摘要后加「（断联时电量）」。
+    // 2) 设置蓝牙详情页（需用户把 com.android.settings 加进作用域）：
+    //    MiuiHeadsetBattery 电量区补断开槽，见 hookSettingsBattery。
     // 两处都只改显示文字，不动框架里的数。
 
     private fun readCachedTriple(mac: String): Triple<Int, Int, Int>? {
@@ -1599,7 +1919,11 @@ class MiConnectModule : XposedModule() {
      *  按顺序（盒、左、右）换成保住的三值；已断开时再加「（断联时）」。
      *  这样单耳在外、双耳在外、全部断开三种状态卡上都是完整三值。 */
     /** 最近一次发出的耳机卡原件（按 tag 存）：断开取消被拦时用它重发一份带标明的。 */
-    private val lastCardByTag = HashMap<String, Notification>()
+    private val lastCardByTag = ConcurrentHashMap<String, Notification>()
+    /** 已重发过带「断」标记的卡 tag：只否决第一次取消（断开清理），
+     *  之后用户手动划掉/系统再取消一律放行，不让卡长期赖在通知栏。 */
+    private val remarkedCardTags: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     private fun hookHeadsetCardText(cl: ClassLoader) {
         hookAll(cl, "android.app.NotificationManager",
@@ -1625,12 +1949,19 @@ class MiConnectModule : XposedModule() {
                                                 // 标明精确到部位：被补的那个值后面直接跟「断」。
                                                 // 补值必标，只跟「断联电量显示」开关走；「全断联时保留电量」
                                                 // 只管整机断开时留不留卡，不管这里的标。
-                                                val nt = fillCardText(cur, t.first, t.second, t.third, true)
+                                                val authCard = config.conn3For(mac)
+                                                val seenCard = ConnAuthority.seenMask(
+                                                    authCard, System.currentTimeMillis())
+                                                val nt = fillCardText(
+                                                    cur, t.first, t.second, t.third, true, seenCard)
                                                 if (nt != cur) {
                                                     extras.putCharSequence(Notification.EXTRA_TEXT, nt)
                                                     lg("headset card text filled $mac -> ${nt.replace("\n", " / ")}")
                                                 }
                                                 lastCardByTag[tag] = notif
+                                                // 卡是连接态新发的：清掉上次断开的已标记记录，
+                                                // 下次断开取消时还能再否决一次
+                                                if (!cur.contains("断")) remarkedCardTags.remove(tag)
                                             }
                                         }
                                     }
@@ -1647,12 +1978,23 @@ class MiConnectModule : XposedModule() {
      *  缺的位不一定是盒/左/右的前缀组合（比如只缺盒和右时，按顺序补会把
      *  左的值填进右——2026-11-23 日志实证：右耳被填了左耳的 100 而非自己的 95）。
      *  三个标签在正文里各出现一次，锚定替换即可。 */
-    private fun fillCardText(text: String, l: Int, r: Int, b: Int, mark: Boolean = false): String {
+    private fun fillCardText(
+        text: String, l: Int, r: Int, b: Int,
+        mark: Boolean = false, seenMask: Int = 0b111,
+    ): String {
         val suffix = if (mark) "断" else ""
         var out = text
-        out = out.replace("充电盒：-", "充电盒：" + b + "%" + suffix)
-        out = out.replace("左：-", "左：" + l + "%" + suffix)
-        out = out.replace("右：-", "右：" + r + "%" + suffix)
+        // seen 门控（v2.22）：本轮会话没见过真实值的部位不补旧值，
+        // 保持「-」（关盖太快盒没连上时不显示盒的断联电量）
+        if (seenMask and FusionBatteryFill.SLOT_BOX != 0) {
+            out = out.replace("充电盒：-", "充电盒：" + b + "%" + suffix)
+        }
+        if (seenMask and FusionBatteryFill.SLOT_LEFT != 0) {
+            out = out.replace("左：-", "左：" + l + "%" + suffix)
+        }
+        if (seenMask and FusionBatteryFill.SLOT_RIGHT != 0) {
+            out = out.replace("右：-", "右：" + r + "%" + suffix)
+        }
         return out
     }
 
@@ -1671,14 +2013,21 @@ class MiConnectModule : XposedModule() {
                         try {
                             val tag = chain.args.firstOrNull { it is String } as? String
                             val id = chain.args.firstOrNull { it is Int } as? Int
-                            val headset = tag != null && (tag.contains("BTHeadset") ||
-                                config.whitelist.any { tag.contains(it) })
+                            // 收窄否决面：只认耳机卡的确切 tag（BTHeadset+白名单 MAC）
+                            // 与确切 id，旧版 tag 含 MAC 就拦、每次重发，误伤面太大
+                            val mac = tag?.removePrefix("BTHeadset")
+                                ?.let { MacUtil.normalize(it) }
+                            val headset = tag != null && mac != null &&
+                                tag == "BTHeadset$mac" && config.whitelist.contains(mac) &&
+                                (id == null || id == 10003)
                             lg("notify cancel seen tag=$tag id=$id headset=$headset")
                             if (headset && chain.args.isNotEmpty() &&
-                                config.batterySync && config.batteryKeep
+                                BatteryKeepGate.vetoNotifyCancel(config.batterySync, config.batteryKeep) &&
+                                tag !in remarkedCardTags
                             ) {
                                 lg("notify cancel vetoed tag=$tag id=$id")
-                                if (tag != null && id != null) remarkCard(chain.thisObject, tag, id)
+                                remarkedCardTags.add(tag!!)
+                                if (id != null) remarkCard(chain.thisObject, tag, id)
                                 return null
                             }
                         } catch (_: Throwable) {}
@@ -1686,6 +2035,1221 @@ class MiConnectModule : XposedModule() {
                     }
                 }
             })
+    }
+
+
+    // ------------------------------------------------------------ 设备融合中心断联电量（设备互联进程）
+    //
+    // 下拉控制中心「设备融合中心」的耳机卡片由设备互联的 circulate 界面渲染
+    // （CirculateWorldActivity / HeadSetsDetail），电量数据统一经
+    // HeadsetServiceController.getBluetoothDeviceBattery(CirculateServiceInfo)
+    // 取：返回 [盒,左,右,盒充,左充,右充] 六元表，源头是
+    // HeadsetDeviceManager 里该设备的 power，取不到时返回 [-1,-1,-1,0,0,0]，
+    // 卡片见全 -1 就把电量区藏掉——断联后融合中心没电量就是这么来的。
+    // 这里在数据出口逐槽补值（v2.1，与通知栏卡片缺位补值一致）：白名单设备
+    // 的无效槽（-1）用保住的三值填，真实值槽完全不碰，补的槽充电位填 0。
+    // 单耳连接时缺位槽本身就是断开证据，不要求整机断联；只有三槽全无效时
+    // 才确认整机断联（状态未知不补，防刚连接 power 未到时误补）。
+    // 「断」标记在视图层缀：详情卡入口 y.g 补值后按 filledMask 给补的
+    // 槽缀「断」（v2.4，观察者回调刷新绕过数据出口、原始 -1 覆盖已补
+    // 显示是 v2.3「第一次显示之后不显示」的根因）；setHeadsetBattery /
+    // setBattery 视图 hook 保留作兜底。
+
+    /** 设备连接态：true 已连接 / false 已断开 / null 状态未知。
+     *  三槽全无效时只有确认断开（false）才补，状态未知不补。 */
+    private fun fusionConnected(mac: String): Boolean? =
+        fusionConnectedDetail(mac).first
+
+    private fun fusionConnectedDetail(mac: String): Pair<Boolean?, String> {
+        val ctx = appContext ?: return null to "no-context"
+        val mgr = ctx.getSystemService(Context.BLUETOOTH_SERVICE)
+            as? android.bluetooth.BluetoothManager ?: return null to "no-manager"
+        val adapter = mgr.adapter ?: return null to "no-adapter"
+        val dev = try { adapter.getRemoteDevice(mac) } catch (_: Throwable) { null }
+            ?: return null to "no-remote-device"
+        return deviceConnectedDetail(dev)
+    }
+
+    /** 给补值槽的百分比文本缀「断」。idNames 顺序固定 [左,右,盒]，与
+     *  filledMask 的 bit1/bit2/bit0 对应；只标补的槽，真实值槽不标。
+     *  idNames 为空是单值视图（只有一个百分比文本），兜底全标。
+     *  id 名对不上（版本差异）时：全槽都补了才兜底全标；部分补值分不清
+     *  哪个文本是哪个槽，宁可漏标不误标。 */
+    private fun fusionMarkPercentTexts(root: View, idNames: List<String>, filledMask: Int): Int {
+        try {
+            var marked = 0
+            if (idNames.isNotEmpty()) {
+                val res = root.context.resources
+                val pkg = root.context.packageName
+                val bits = listOf(
+                    FusionBatteryFill.SLOT_LEFT,
+                    FusionBatteryFill.SLOT_RIGHT,
+                    FusionBatteryFill.SLOT_BOX,
+                )
+                for ((idx, name) in idNames.withIndex()) {
+                    if (filledMask and bits[idx] == 0) continue
+                    val id = res.getIdentifier(name, "id", pkg)
+                    if (id == 0) continue
+                    val tv = root.findViewById<TextView>(id) ?: continue
+                    val t = tv.text?.toString() ?: continue
+                    if (t.endsWith("%") && !t.endsWith("%断")) {
+                        tv.text = t + "断"
+                        marked++
+                    }
+                }
+            }
+            if (marked == 0 && (idNames.isEmpty() || filledMask == 0b111)) {
+                val texts = ArrayList<TextView>()
+                collectPercentTextViews(root, texts, 0)
+                for (tv in texts) {
+                    val t = tv.text?.toString() ?: continue
+                    if (t.endsWith("%")) { tv.text = t + "断"; marked++ }
+                }
+            }
+            return marked
+        } catch (_: Throwable) { return 0 }
+    }
+
+    private fun collectPercentTextViews(view: View?, out: MutableList<TextView>, depth: Int) {
+        if (view == null || depth > 6 || out.size > 8) return
+        try {
+            if (view is TextView) {
+                val t = view.text?.toString()
+                if (t != null && t.matches(Regex("\\d+%"))) out.add(view)
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) collectPercentTextViews(view.getChildAt(i), out, depth + 1)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    // 融合诊断回传：hook 装没装上、最近一次判定补没补+原因码、milink 侧
+    // 配置状态，经 BATTERY_SYNC 扩展字段回设置页落 prefs，诊断导出能看到。
+    // v2.0/v2.1 融合不显示盲修两轮的教训：没有诊断面就只能猜。
+    // 节流：原因变化才发，或同原因至少隔 60 秒；安装结果必发一次。
+    @Volatile private var fusionDiagLast: String = ""
+    @Volatile private var fusionDiagAtMs: Long = 0L
+
+    private fun reportFusionDiag(reason: String, force: Boolean = false) {
+        try {
+            val now = SystemClock.elapsedRealtime()
+            if (!force && reason == fusionDiagLast && now - fusionDiagAtMs < 60_000L) return
+            fusionDiagLast = reason
+            fusionDiagAtMs = now
+            val app = appContext ?: return
+            val proc = try {
+                Class.forName("android.app.ActivityThread")
+                    .getMethod("currentProcessName").invoke(null) as? String
+            } catch (_: Throwable) { null } ?: targetPackage
+            val diag = "proc=$proc reason=$reason src=$configSource " +
+                "wl=${config.whitelist.size} battery3=${config.battery3.keys} " +
+                "sync=${config.batterySync} keep=${config.batteryKeep} seq=${config.seq} " +
+                "connState=$lastFusionConnSource"
+            val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
+                setPackage(ConfigBus.MODULE_PACKAGE)
+                setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                putExtra("token", ConfigBus.TOKEN)
+                putExtra("fusion_diag", diag)
+            }
+            app.sendBroadcast(intent)
+            lg("fusion diag sent: $diag")
+        } catch (_: Throwable) {}
+    }
+
+    /** 逐槽补值共用入口：数据出口与详情卡入口都走这里，保证两条路径
+     *  补值条件一致（白名单/保住值/全无效才查连接态/keep 开关）。
+     *  补了就更新 fusionSub 并打日志；没补返回 null。调用方负责
+     *  batterySync 总闸与诊断原因。 */
+    @Volatile private var lastFusionConnSource: String = "local"
+
+    private fun fusionFillFor(mac: String, six: List<Int?>): FusionBatteryFill.Result? {
+        if (!config.whitelist.contains(mac)) return null
+        val kept = parseTripleCsv(config.battery3For(mac)) ?: return null
+        // 权威连接态优先（v2.14）：右耳连着时融合六元表全 -1 会误判
+        // 全断联；新鲜权威态合并进六元表，部分连接缺位照补不受 keep 挡
+        val auth = config.conn3For(mac)
+        val nowMs = System.currentTimeMillis()
+        val localSix = (0..5).map { six.getOrNull(it) ?: -1 }
+        val (mergedSix, src) = ConnAuthority.mergeSix(localSix, auth, nowMs)
+        lastFusionConnSource = src
+        val allInvalid = (0..2).all { mergedSix[it] !in 0..100 }
+        val connected = if (allInvalid) {
+            ConnAuthority.connected(auth, nowMs, fusionConnected(mac)).first
+        } else null
+        val filled = FusionBatteryFill.fill(
+            mergedSix, kept, whitelisted = true,
+            batterySync = true, connected = connected,
+            batteryKeep = config.batteryKeep,
+            seenMask = ConnAuthority.seenMask(auth, nowMs),
+        ) ?: return null
+        val v = filled.values
+        fusionSub = FusionSub(
+            mac, v[1], v[2], v[0], filled.filledMask,
+            SystemClock.elapsedRealtime(),
+        )
+        lg("fusion battery filled $mac l=${v[1]} r=${v[2]} b=${v[0]} mask=${filled.filledMask}")
+        return filled
+    }
+
+    /** 详情卡 HeadSetsDetail 里的设备 MAC：headsetInfo.deviceId，
+     *  字段名与 getter 都试（反编译 18.2.5.0 证实字段 headsetInfo 在）。 */
+    private fun fusionDetailMac(detail: Any): String? {
+        val info = findFieldValue(detail, "headsetInfo") ?: try {
+            detail.javaClass.getMethod("getHeadsetInfo").invoke(detail)
+        } catch (_: Throwable) { null } ?: return null
+        val deviceId = findFieldValue(info, "deviceId") as? String ?: return null
+        return MacUtil.normalize(deviceId)
+    }
+
+    /** 详情卡电量区 y 持有三值/单值两个视图，字段名混淆，按类型找。 */
+    private fun fusionCardView(card: Any, typeName: String): View? {
+        var cls: Class<*>? = card.javaClass
+        while (cls != null) {
+            for (f in cls.declaredFields) {
+                if (f.type.name == typeName) {
+                    try {
+                        f.isAccessible = true
+                        return f.get(card) as? View
+                    } catch (_: Throwable) { return null }
+                }
+            }
+            cls = cls.superclass
+        }
+        return null
+    }
+
+    private fun hookFusionBattery(cl: ClassLoader) {
+        val nData = hookAll(cl, "com.miui.circulate.api.protocol.headset.HeadsetServiceController",
+            { m -> m.name == "getBluetoothDeviceBattery" && m.parameterTypes.size == 1 },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        try {
+                            // 融合路径自己刷新配置：milink 的 :ui 进程很少走判定路径，
+                            // 旧版这里直接读 config，进程启动时没拿到广播就永远是
+                            // 默认空名单，补值条件永远落空（不显示根因之一）
+                            refreshConfig()
+                            if (!config.batterySync) {
+                                reportFusionDiag("sync-off")
+                                return result
+                            }
+                            val list = result as? List<*> ?: run {
+                                reportFusionDiag("not-list:${result?.javaClass?.simpleName}")
+                                return result
+                            }
+                            val info = chain.args.getOrNull(0) ?: run {
+                                reportFusionDiag("no-info")
+                                return result
+                            }
+                            val deviceId = findFieldValue(info, "deviceId") as? String ?: run {
+                                reportFusionDiag("no-deviceId")
+                                return result
+                            }
+                            val mac = MacUtil.normalize(deviceId) ?: run {
+                                reportFusionDiag("bad-deviceId:$deviceId")
+                                return result
+                            }
+                            if (!config.whitelist.contains(mac)) {
+                                reportFusionDiag("not-whitelisted:$mac")
+                                return result
+                            }
+                            parseTripleCsv(config.battery3For(mac)) ?: run {
+                                reportFusionDiag("no-kept:$mac")
+                                return result
+                            }
+                            val six = (0 until 6).map {
+                                (list.getOrNull(it) as? Number)?.toInt()
+                            }
+                            val filled = fusionFillFor(mac, six) ?: run {
+                                val allInvalid = (0..2).all {
+                                    val v = six[it]; v == null || v !in 0..100
+                                }
+                                val connected = if (allInvalid) fusionConnected(mac) else null
+                                reportFusionDiag(
+                                    "no-fill:$mac six=$six conn=$connected keep=${config.batteryKeep}",
+                                )
+                                return result
+                            }
+                            reportFusionDiag("filled:$mac mask=${filled.filledMask} v=${filled.values}")
+                            return filled.values
+                        } catch (_: Throwable) {}
+                        return result
+                    }
+                }
+            })
+        // 三值视图：收到刚补后的三值，只给补的槽缀「断」
+        val nView = hookAll(cl, "com.miui.circulate.world.view.MLHeadsetBatteryView",
+            { m -> m.name == "setHeadsetBattery" && m.parameterTypes.size == 6 },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        try {
+                            val sub = fusionSub ?: return result
+                            if (SystemClock.elapsedRealtime() - sub.atMs > 5_000L) return result
+                            val l = (chain.args.getOrNull(0) as? Number)?.toInt()
+                            val r = (chain.args.getOrNull(1) as? Number)?.toInt()
+                            val b = (chain.args.getOrNull(2) as? Number)?.toInt()
+                            if (l == sub.l && r == sub.r && b == sub.b) {
+                                (chain.thisObject as? View)?.let { v ->
+                                    fusionMarkPercentTexts(v, listOf(
+                                        "left_ear_battery_text",
+                                        "right_ear_battery_text",
+                                        "case_battery_text",
+                                    ), sub.filledMask)
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        return result
+                    }
+                }
+            })
+        // 单值视图（单耳/头戴类卡片）：显示的是左或右的值，对上补的槽才缀「断」
+        val nSingle = hookAll(cl, "com.miui.circulate.world.view.MLBatteryView",
+            { m -> m.name == "setBattery" && m.parameterTypes.size == 2 },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        try {
+                            val sub = fusionSub ?: return result
+                            if (SystemClock.elapsedRealtime() - sub.atMs > 5_000L) return result
+                            val v = (chain.args.getOrNull(0) as? Number)?.toInt() ?: return result
+                            // 只标补的槽；数值与真实槽相同分不清时宁可漏标不误标
+                            // （同值另一台耳机/真实槽误标的防护）
+                            val leftFilled = sub.filledMask and FusionBatteryFill.SLOT_LEFT != 0
+                            val rightFilled = sub.filledMask and FusionBatteryFill.SLOT_RIGHT != 0
+                            val filledHit = (leftFilled && v == sub.l) || (rightFilled && v == sub.r)
+                            val realHit = (!leftFilled && v == sub.l) || (!rightFilled && v == sub.r)
+                            if (v >= 0 && filledHit && !realHit) {
+                                (chain.thisObject as? View)?.let { view ->
+                                    fusionMarkPercentTexts(view, emptyList(), sub.filledMask)
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        return result
+                    }
+                }
+            })
+        // 详情卡电量区入口 y.g(List, HeadSetsDetail)：首次渲染与观察者
+        // 回调刷新都汇到这里。v2.3 只补数据出口，回调
+        // onBluetoothBatteryChanged 拿原始六元表（含 -1）直达此处覆盖
+        // 已补显示——「第一次显示、之后不显示」就是这么来的。这里补值
+        // 后再 proceed，渲染完按 filledMask 给补的槽缀「断」，标记不
+        // 靠数值相等匹配（同为 100 分不清真实槽与补值槽）。
+        val nCard = hookAll(cl, "com.miui.circulateplus.world.headset.y",
+            { m ->
+                m.name == "g" && m.parameterTypes.size == 2 &&
+                    List::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    m.parameterTypes[1].name == "com.miui.circulateplus.world.headset.HeadSetsDetail"
+            },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        var newArgs: Array<Any?> = chain.args.toTypedArray()
+                        var mac: String? = null
+                        var effMask = 0
+                        try {
+                            refreshConfig()
+                            val list = chain.args.getOrNull(0) as? List<*>
+                            val detail = chain.args.getOrNull(1)
+                            if (config.batterySync && list != null && detail != null) {
+                                mac = fusionDetailMac(detail)
+                                if (mac != null) {
+                                    val six = (0 until 6).map {
+                                        (list.getOrNull(it) as? Number)?.toInt()
+                                    }
+                                    val filled = fusionFillFor(mac, six)
+                                    if (filled != null) {
+                                        newArgs = arrayOf(filled.values, detail)
+                                        effMask = filled.filledMask
+                                    } else {
+                                        // 数据已在出口补过（首次渲染 S 路径）：
+                                        // 复用同轮渲染刚补的 mask 标记
+                                        val sub = fusionSub
+                                        val sameTriple = sub != null && sub.mac == mac &&
+                                            six.getOrNull(0) == sub.b &&
+                                            six.getOrNull(1) == sub.l &&
+                                            six.getOrNull(2) == sub.r
+                                        effMask = FusionBatteryFill.effectiveMask(
+                                            0, sub?.filledMask ?: 0,
+                                            if (sub != null) SystemClock.elapsedRealtime() - sub.atMs else Long.MAX_VALUE,
+                                            sameTriple,
+                                        )
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        val result = chain.proceed(newArgs)
+                        try {
+                            val m = mac
+                            if (m != null && effMask != 0) {
+                                val card = chain.thisObject
+                                var marked = 0
+                                var miss = ""
+                                val three = card?.let {
+                                    fusionCardView(it, "com.miui.circulate.world.view.MLHeadsetBatteryView")
+                                }
+                                if (three != null && three.visibility == View.VISIBLE) {
+                                    marked = fusionMarkPercentTexts(three, listOf(
+                                        "left_ear_battery_text",
+                                        "right_ear_battery_text",
+                                        "case_battery_text",
+                                    ), effMask)
+                                    if (marked == 0) miss = "three-view-no-text"
+                                } else {
+                                    val single = card?.let {
+                                        fusionCardView(it, "com.miui.circulate.world.view.MLBatteryView")
+                                    }
+                                    if (single != null && single.visibility == View.VISIBLE) {
+                                        // 单值卡显示哪只耳由设备 type 定（y.g 同款判定）：
+                                        // type 2/7 显示右，type 6 显示左
+                                        val detail = chain.args.getOrNull(1)
+                                        val type = detail?.let {
+                                            val di = findFieldValue(it, "headsetDeviceInfo")
+                                            (di?.let { d -> findFieldValue(d, "type") } as? Number)?.toInt()
+                                        }
+                                        val slot = when (type) {
+                                            2, 7 -> FusionBatteryFill.SLOT_RIGHT
+                                            6 -> FusionBatteryFill.SLOT_LEFT
+                                            else -> 0
+                                        }
+                                        if (slot != 0 && effMask and slot != 0) {
+                                            marked = fusionMarkPercentTexts(single, emptyList(), effMask)
+                                            if (marked == 0) miss = "single-view-no-text"
+                                        } else {
+                                            miss = "single-slot-not-filled type=$type"
+                                        }
+                                    } else {
+                                        miss = "no-visible-view"
+                                    }
+                                }
+                                if (marked > 0) {
+                                    reportFusionDiag("marked:$m mask=$effMask n=$marked via=yg")
+                                } else {
+                                    reportFusionDiag("view-miss:$m mask=$effMask $miss")
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        return result
+                    }
+                }
+            })
+        lg("fusion hooks installed data=$nData view=$nView single=$nSingle card=$nCard pkg=$targetPackage")
+        // 安装结果回传诊断（appContext 可能还没就绪，延后一拍再发）
+        Thread {
+            try {
+                Thread.sleep(2_000L)
+                ensureConfigBus()
+                refreshConfig(force = true)
+                reportFusionDiag("installed data=$nData view=$nView single=$nSingle card=$nCard", force = true)
+            } catch (_: Throwable) {}
+        }.apply { isDaemon = true; name = "mcf-fusion-diag" }.start()
+    }
+
+    // ------------------------------------------------------------ 小米耳机 app 断联电量
+    //
+    // 反编译 com.mi.earphone 1.39.0 定案：详情页电量区是
+    // settings.ui.battery.BatteryInfoContainer（View），构造后 post 观察
+    // LiveDataBus "OnDeviceTargetInfoChange" 的 DeviceElectricInfo：
+    // infoList 按 index 0=左 1=右 2=盒（voltage=百分比、isCharge=充电），
+    // 仅当当前设备 isDeviceConnected 且 infoList 非空才 setView 显示，
+    // 否则整区 gone；DeviceSettingsFragment 刷新时还按连接态调
+    // dealVisible(connected)（骨传导 dealVisible(false)），setChargingView
+    // 末尾 setVisible(this, dealVisible)。断联时电量区就是被这两处藏掉的。
+    // 显示文本 chargeL/R/BoxPercentView，格式 "%d%%"。
+    // 设备身份：DeviceElectricInfo.miEarphoneDeviceInfo.getAddress() 按
+    // opType 可能给 BLE 地址，BluetoothDeviceExt 另有 getBleAddress/
+    // getEdrAddress——全部地址都查白名单（弹窗回归教训）。
+    //
+    // 补法（与融合中心同判定 FusionBatteryFill）：hook 唯一汇合点
+    // onBatteryChanged，先 proceed 原逻辑（连接时显示完全不碰），补值
+    // 成立时再用填充后的 BatteryInfo 调私有 setView 覆盖渲染、强制
+    // 可见、给补的槽缀「断」；dealVisible(false) 同样拦截：补值成立时
+    // 改 true 并重新填充，防片段刷新把刚补的显示藏回去。不改
+    // DeviceElectricInfo 本体（LiveDataBus 其他观察者共用同一对象）。
+
+    @Volatile private var earphoneDiagLast: String = ""
+    @Volatile private var earphoneDiagAtMs: Long = 0L
+    /** 最近一次 onBatteryChanged 的六元表与设备，供 dealVisible 拦截判定。 */
+    @Volatile private var earphoneLastSix: List<Int>? = null
+    @Volatile private var earphoneLastMac: String? = null
+
+    /** 耳机 app 诊断/心跳回传：设置页凭 earphone_diag_at 新鲜度判定
+     *  com.mi.earphone 是否已勾选作用域（LSPosed 作用域不可直接读）。
+     *  节流同融合诊断：原因变化才发，或同原因至少隔 60 秒。 */
+    private fun reportEarphoneDiag(reason: String, force: Boolean = false) {
+        try {
+            // appContext 没就绪时先别记节流：v2.8 安装心跳就是这样丢的——
+            // 先更新 last/at 再发现没 Context 直接 return，之后同原因 60 秒
+            // 内全被节流吞掉，设置页一直判未启用。没发出去就不算发过。
+            if (appContext == null) ensureConfigBus()
+            val app = appContext ?: return
+            val now = SystemClock.elapsedRealtime()
+            if (!force && reason == earphoneDiagLast && now - earphoneDiagAtMs < 60_000L) return
+            earphoneDiagLast = reason
+            earphoneDiagAtMs = now
+            val diag = "reason=$reason proc=${processName()} src=$configSource " +
+                "wl=${config.whitelist.size} battery3=${config.battery3.keys} " +
+                "sync=${config.batterySync} keep=${config.batteryKeep} seq=${config.seq}"
+            val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
+                setPackage(ConfigBus.MODULE_PACKAGE)
+                setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                putExtra("token", ConfigBus.TOKEN)
+                putExtra("earphone_diag", diag)
+            }
+            app.sendBroadcast(intent)
+            lg("earphone diag sent: $diag")
+        } catch (_: Throwable) {}
+    }
+
+    // ------------------------------------------------------------ 设置蓝牙详情页断联电量
+    //
+    // 反编译 com.android.settings v17 定案（classes2.dex）：详情页电量区
+    // 由 bluetooth.tws.MiuiHeadsetBattery 渲染，字段 mLeftBattery/
+    // mRightBattery/mBoxBattery（255=无效，bit7=充电），mDevice 为
+    // BluetoothDevice，mRootView 弱引用详情页根 View；updateUi() post
+    // 10ms 后把无效槽 TextView（R.id.leftBattery/rightBattery/boxBattery）
+    // 写「-」、真实槽写「N%」；initBatteryDefault/onDeviceDisconnectted
+    // 直接全写「-」。列表摘要不显示断联电量（v2.15 用户纠正，只详情页），
+    // 旧 setSummary 摘要补值已撤。
+    // hook 汇合点 updateUi/initBatteryDefault/onDeviceDisconnectted：
+    // 原逻辑 proceed 后延时 60ms（等它 10ms 的渲染 runnable 落地）再补，
+    // 读字段+当前文本判定（SettingsBattery 纯逻辑），只改补槽文本缀「断」，
+    // 真实槽不碰。设备身份 mDevice 全部地址查白名单（BLE/经典双地址教训）。
+    // 不写蓝牙框架、不落文件；未勾选作用域时本进程不注入、完全不启用。
+
+    @Volatile private var settingsDiagLast: String = ""
+    @Volatile private var settingsDiagAtMs: Long = 0L
+
+    /** 当前进程名（诊断区分主进程/:remote 等子进程，v2.18）。 */
+    private fun processName(): String = try {
+        android.app.Application.getProcessName() ?: "?"
+    } catch (_: Throwable) { "?" }
+
+    @Volatile private var settingsTextScanAtMs: Long = 0L
+
+    /** 从 View 的 Context 包装链里找 Activity。 */
+    private fun activityOf(ctx: Context?): android.app.Activity? {
+        var c = ctx
+        while (c != null) {
+            if (c is android.app.Activity) return c
+            c = (c as? android.content.ContextWrapper)?.baseContext
+        }
+        return null
+    }
+
+    private fun reportSettingsDiag(reason: String, force: Boolean = false) {
+        try {
+            if (appContext == null) ensureConfigBus()
+            val app = appContext ?: return
+            val now = SystemClock.elapsedRealtime()
+            if (!force && reason == settingsDiagLast && now - settingsDiagAtMs < 60_000L) return
+            settingsDiagLast = reason
+            settingsDiagAtMs = now
+            val diag = "reason=$reason proc=${processName()} src=$configSource " +
+                "wl=${config.whitelist.size} battery3=${config.battery3.keys} " +
+                "sync=${config.batterySync} keep=${config.batteryKeep} seq=${config.seq}"
+            val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
+                setPackage(ConfigBus.MODULE_PACKAGE)
+                setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                putExtra("token", ConfigBus.TOKEN)
+                putExtra("settings_diag", diag)
+                // detail 判定行单独落盘：settings_diag 只留最后一条，
+                // installed 心跳会把 detail 判定覆盖掉、诊断里看不见。
+                if (reason.startsWith("detail:")) putExtra("settings_detail_diag", diag)
+            }
+            app.sendBroadcast(intent)
+            lg("settings diag sent: $diag")
+        } catch (_: Throwable) {}
+    }
+
+    /** 详情页是否在前台（Activity onResume/onPause 维护）。TextView.setText
+     *  全局 hook 只在详情页前台时才有意义，非前台直接短路，设置日常
+     *  使用零额外开销（只读一个 volatile）。 */
+    @Volatile private var settingsDetailForeground = false
+
+    /** 扫描调度代际：新调度作废旧调度的未执行延时段，多个入口
+     *  （构造器/回调/Fragment/Activity/setText）同开详情页时只跑
+     *  最新一轮，不叠加整树扫描。 */
+    private val settingsScanGen = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 详情页补值调度：多段延时幂等补（原渲染 10ms 落地、后续
+     *  onBatteryChanged 再渲染冲掉时后续段再补回）。 */
+    private fun scheduleSettingsDetailFill(self: Any, from: String) {
+        try {
+            val gen = settingsScanGen.incrementAndGet()
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            for (delay in longArrayOf(60L, 1_200L, 4_000L)) {
+                handler.postDelayed({
+                    if (gen == settingsScanGen.get()) fillSettingsDetail(self)
+                }, delay)
+            }
+        } catch (t: Throwable) {
+            lge("settings detail schedule failed", t)
+        }
+    }
+
+    private fun hookSettingsBattery(cl: ClassLoader) {
+        // v2.16：v2.15 只 hook updateUi/initBatteryDefault/onDeviceDisconnectted，
+        // 真机诊断 detail=3 装上但全程无 detail: 判定行——这三个入口在
+        // 详情页打开时不一定被调用（初始「-」是布局默认值，右耳真实值走
+        // onBatteryChanged 广播回调，initBatteryDefault 只在特定分支调）。
+        // 补齐必经入口：构造器（Fragment.onResume 每次创建）、
+        // onBatteryChanged 全部重载、Fragment.onResume（页面可见必经，
+        // 读 mMiuiHeadsetBattery 字段调度补值）。
+        val entryNames = setOf(
+            "updateUi", "initBatteryDefault", "onDeviceDisconnectted", "onBatteryChanged",
+        )
+        var n = hookAll(cl, "com.android.settings.bluetooth.tws.MiuiHeadsetBattery",
+            { m -> m.name in entryNames },
+            { m ->
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        chain.thisObject?.let { scheduleSettingsDetailFill(it, m.name) }
+                        return result
+                    }
+                }
+            })
+        // 构造器：实例一创建就调度（字段在构造器内赋值，proceed 后读）
+        try {
+            val cls = Class.forName(
+                "com.android.settings.bluetooth.tws.MiuiHeadsetBattery", false, cl)
+            for (ctor in cls.declaredConstructors) {
+                try {
+                    hook(ctor).intercept(object : XposedInterface.Hooker {
+                        override fun intercept(chain: XposedInterface.Chain): Any? {
+                            val result = chain.proceed(chain.args.toTypedArray())
+                            chain.thisObject?.let { scheduleSettingsDetailFill(it, "ctor") }
+                            return result
+                        }
+                    })
+                    n++
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+        // Fragment.onResume：详情页可见必经，兜底全部入口
+        n += hookAll(cl, "com.android.settings.bluetooth.MiuiHeadsetFragment",
+            { m -> m.name == "onResume" && m.parameterTypes.isEmpty() },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        try {
+                            val frag = chain.thisObject
+                            val battery = frag?.let { findFieldValue(it, "mMiuiHeadsetBattery") }
+                            if (battery != null) {
+                                scheduleSettingsDetailFill(battery, "fragment-onResume")
+                            }
+                        } catch (t: Throwable) {
+                            lge("settings detail fragment schedule failed", t)
+                        }
+                        return result
+                    }
+                }
+            })
+        // v2.17 必经汇合点兜底：真机 detail=8 全装上仍无 detail:invoked，
+        // 详情入口 hook 可能根本没被调用（页面已开着/入口路径不同）。
+        // hook Activity.onResume/onCreate（设置进程内），只认
+        // MiuiHeadsetActivity（含子类），扫 decorView 三个电量 TextView
+        // id 补值；身份从 Intent DEVICE/bluetoothaddress/mDevice 字段确认，
+        // 确认不了不补、防误补其他设备页。
+        n += hookAll(cl, "android.app.Activity",
+            { m -> (m.name == "onResume" || m.name == "onCreate" || m.name == "onPause") &&
+                m.parameterTypes.size <= 1 },
+            { m ->
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        try {
+                            val act = chain.thisObject as? android.app.Activity
+                            if (act != null && isHeadsetActivity(act)) {
+                                if (m.name == "onPause") {
+                                    settingsDetailForeground = false
+                                } else {
+                                    settingsDetailForeground = true
+                                    scheduleSettingsDetailActivityScan(act, "activity-${m.name}")
+                                }
+                            } else if (act != null && m.name == "onResume") {
+                                // 其他页面到前台：详情页已不在前台
+                                settingsDetailForeground = false
+                            }
+                        } catch (t: Throwable) {
+                            lge("settings detail activity schedule failed", t)
+                        }
+                        return result
+                    }
+                }
+            })
+        // v2.18 渲染必经兜底：hook TextView.setText(CharSequence)，只认
+        // 详情页三个电量控件 id 且文本为「-」/百分比时，调度 Activity
+        // 扫描补值（身份确认不了不补）。我们补的「N%断」不匹配触发
+        // 条件，不会自循环；扫描调度 2 秒节流防渲染风暴。
+        n += hookAll(cl, "android.widget.TextView",
+            { m -> m.name == "setText" && m.parameterTypes.size == 1 &&
+                m.parameterTypes[0] == CharSequence::class.java },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        // 快速短路：详情页不在前台时零开销（设置日常使用
+                        // 每条 setText 只多读一个 volatile）；节流窗内同样短路，
+                        // 不走 Context 链与类名比对。文本判定不用正则：
+                        // 先卡长度（「-」或「N%」最长 4），再逐字查数字。
+                        if (!settingsDetailForeground) return result
+                        try {
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - settingsTextScanAtMs < 2_000L) return result
+                            val text = (chain.args.firstOrNull() as? CharSequence)
+                                ?.toString()?.trim() ?: return result
+                            val isBatteryText = text == "-" ||
+                                (text.length in 2..4 && text.endsWith("%") &&
+                                    text.dropLast(1).all { it.isDigit() })
+                            if (!isBatteryText) return result
+                            val tv = chain.thisObject as? TextView ?: return result
+                            val act = activityOf(tv.context)
+                            if (act != null && isHeadsetActivity(act)) {
+                                settingsTextScanAtMs = now
+                                scheduleSettingsDetailActivityScan(act, "textview-setText")
+                            }
+                        } catch (_: Throwable) {}
+                        return result
+                    }
+                }
+            })
+        lg("settings hooks installed detail=$n list=removed pkg=$targetPackage proc=${processName()}")
+        // 安装结果回传诊断+心跳（appContext 可能还没就绪，延后一拍再发；
+        // 发不出去不记节流，详情页首次补值判定还会再报）
+        Thread {
+            try {
+                repeat(15) {
+                    Thread.sleep(2_000L)
+                    ensureConfigBus()
+                    if (appContext != null) {
+                        refreshConfig(force = true)
+                        reportSettingsDiag("installed detail=$n list=removed", force = true)
+                        return@Thread
+                    }
+                }
+            } catch (_: Throwable) {}
+        }.apply { isDaemon = true; name = "mcf-settings-diag" }.start()
+    }
+
+    private fun isHeadsetActivity(act: android.app.Activity): Boolean {
+        var cls: Class<*>? = act.javaClass
+        while (cls != null) {
+            // MiuiHeadsetActivityPlugin 是插件入口变体（manifest 实证同为
+            // singleInstance），一并认，身份仍靠 Intent 地址确认白名单。
+            if (cls.name == "com.android.settings.bluetooth.MiuiHeadsetActivity" ||
+                cls.name == "com.android.settings.bluetooth.MiuiHeadsetActivityPlugin"
+            ) return true
+            cls = cls.superclass
+        }
+        return false
+    }
+
+    /** Activity 视图树扫描调度（v2.17 必经汇合点兜底）。 */
+    private fun scheduleSettingsDetailActivityScan(act: android.app.Activity, from: String) {
+        val gen = settingsScanGen.incrementAndGet()
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        // 插件内容异步加载，4 秒晚段兜底；新调度作废旧段不叠加
+        for (delay in longArrayOf(60L, 400L, 1_200L, 4_000L)) {
+            handler.postDelayed({
+                if (gen == settingsScanGen.get()) scanSettingsDetailActivity(act, from)
+            }, delay)
+        }
+    }
+
+    /** 扫 MiuiHeadsetActivity 的 decorView 三个电量 TextView 补值。
+     *  身份从 Intent DEVICE/bluetoothaddress/mDevice 字段确认白名单，
+     *  确认不了不补。 */
+    private fun scanSettingsDetailActivity(act: android.app.Activity, from: String) {
+        try {
+            refreshConfig()
+            val addresses = ArrayList<String?>()
+            try {
+                val dev = act.intent?.getParcelableExtra<BluetoothDevice>(
+                    "android.bluetooth.device.extra.DEVICE")
+                addresses.add(dev?.address)
+                addresses.add(
+                    dev?.javaClass?.getMethod("getIdentityAddress")?.invoke(dev) as? String)
+            } catch (_: Throwable) {}
+            try { addresses.add(act.intent?.getStringExtra("bluetoothaddress")) }
+            catch (_: Throwable) {}
+            try {
+                val dev = findFieldValue(act, "mDevice") as? BluetoothDevice
+                addresses.add(dev?.address)
+                addresses.add(
+                    dev?.javaClass?.getMethod("getIdentityAddress")?.invoke(dev) as? String)
+            } catch (_: Throwable) {}
+            val mac = EarphoneBattery.matchedMac(addresses, config.whitelist)
+            if (mac == null) {
+                reportSettingsDiag("detail:activity-not-whitelisted from=$from addrs=$addresses")
+                return
+            }
+            val root = act.window?.decorView ?: run {
+                reportSettingsDiag("detail:activity-no-decor mac=$mac from=$from")
+                return
+            }
+            // decorView 优先；找不到控件再扫本进程全部窗口根（v2.20）
+            var views = settingsDetailViews(root)
+            if (views.all { it == null }) {
+                for (r in allWindowRoots()) {
+                    if (r === root) continue
+                    val v2 = settingsDetailViews(r)
+                    if (v2.any { it != null }) { views = v2; break }
+                }
+            }
+            if (views.all { it == null }) {
+                reportSettingsDiag("detail:activity-no-views mac=$mac from=$from")
+                return
+            }
+            val texts = views.map { it?.get() }
+            val localSix = SettingsBattery.sixFromDetail(
+                SettingsBattery.rawFromText(texts[0]),
+                SettingsBattery.rawFromText(texts[1]),
+                SettingsBattery.rawFromText(texts[2]),
+                texts[0], texts[1], texts[2],
+            )
+            applySettingsDetailFill(views, mac, localSix, from)
+        } catch (t: Throwable) {
+            lge("settings detail activity scan failed", t)
+        }
+    }
+
+    /** 通用文本控件引用（v2.20）：真机 decorView 扫出零个
+     *  android.widget.TextView，文本控件可能是 Miuix 自定义类
+     *  （不继承 TextView）。凡有 getText()/setText(CharSequence)
+     *  的 View 都认，读写走反射。 */
+    private class SettingsTextRef(
+        val view: View,
+        val get: () -> String?,
+        val set: (String) -> Unit,
+    )
+
+    // v2.21 根因修复：此前用 ConcurrentHashMap.getOrPut 缓存，
+    // 非文本控件算出 null 后 put 抛 NPE（ConcurrentHashMap 不许
+    // null 值），遍历在 decorView 根节点就中断——census 只数根、
+    // 候选清单异常、补值扫描零控件。改 synchronized HashMap 允许存
+    // null（负缓存），get/set 反射调用也各自兜底不炸遍历。
+    private val settingsTextMethodCache =
+        HashMap<Class<*>, Pair<java.lang.reflect.Method, java.lang.reflect.Method>?>()
+
+    private fun textRefOf(v: View): SettingsTextRef? {
+        if (v is TextView) return SettingsTextRef(v, { v.text?.toString() }, { v.text = it })
+        val pair = synchronized(settingsTextMethodCache) {
+            if (settingsTextMethodCache.containsKey(v.javaClass)) {
+                settingsTextMethodCache[v.javaClass]
+            } else {
+                val computed = try {
+                    val g = v.javaClass.getMethod("getText")
+                    val s = v.javaClass.getMethod("setText", CharSequence::class.java)
+                    if (CharSequence::class.java.isAssignableFrom(g.returnType)) g to s else null
+                } catch (_: Throwable) { null }
+                settingsTextMethodCache[v.javaClass] = computed
+                computed
+            }
+        } ?: return null
+        return SettingsTextRef(
+            v,
+            { try { (pair.first.invoke(v) as? CharSequence)?.toString() }
+              catch (_: Throwable) { null } },
+            { try { pair.second.invoke(v, it) } catch (_: Throwable) {} },
+        )
+    }
+
+    /** 收集视图树全部文本控件（先序）及父容器标识。
+     *  遍历走 ViewTreeWalk 通用实现（v2.21，与 census 共用，
+     *  逐层下钻、单节点异常不中断整棵树）。 */
+    private fun collectTextRefs(root: View): Pair<List<SettingsTextRef>, List<Int>> {
+        val views = ArrayList<SettingsTextRef>()
+        val parents = ArrayList<Int>()
+        val parentIds = HashMap<View, Int>()
+        val nodes = ViewTreeWalk.preorder(root) { v ->
+            if (v is ViewGroup) {
+                (0 until v.childCount).mapNotNull { v.getChildAt(it) }
+            } else emptyList()
+        }
+        for ((v, parent) in nodes) {
+            val ref = try { textRefOf(v) } catch (_: Throwable) { null } ?: continue
+            if (ref.get() != null) {
+                views.add(ref)
+                parents.add(parent?.let { parentIds.getOrPut(it) { parentIds.size } } ?: -1)
+            }
+        }
+        return views to parents
+    }
+
+    /** 详情页电量控件定位：id 第一优先（离机包 id 实证存在），
+     *  真机 no-views 说明运行时 id 对不上，缺槽改按标签文本定位
+     *  （headsetlayout.xml 实证：左/右/充电盒标签与数值同父容器）。 */
+    private fun settingsDetailViews(root: View): List<SettingsTextRef?> {
+        val res = root.context.resources
+        val pkg = root.context.packageName
+        val byId = listOf("leftBattery", "rightBattery", "boxBattery").map { name ->
+            val id = res.getIdentifier(name, "id", pkg)
+            if (id == 0) null else root.findViewById<View>(id)?.let { textRefOf(it) }
+        }.toMutableList()
+        if (byId.any { it == null }) {
+            try {
+                val (refs, parents) = collectTextRefs(root)
+                val located = SettingsBattery.locateByLabels(
+                    refs.map { it.get().orEmpty() }, parents)
+                for (i in 0..2) {
+                    if (byId[i] == null) byId[i] = located[i]?.let { refs[it] }
+                }
+            } catch (_: Throwable) {}
+        }
+        return byId
+    }
+
+    /** 本进程全部窗口根视图（v2.20）：详情内容可能不在 Activity
+     *  decorView 里（插件窗口/独立窗口），扫全部窗口找电量标签。 */
+    private fun allWindowRoots(): List<View> = try {
+        val wmg = Class.forName("android.view.WindowManagerGlobal")
+        val inst = wmg.getMethod("getInstance").invoke(null)
+        val field = wmg.getDeclaredField("mViews").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        (field.get(inst) as? List<View>)?.toList().orEmpty()
+    } catch (_: Throwable) { emptyList() }
+
+    /** 详情页电量区补值（主线程，渲染落地后执行）。 */
+    private fun fillSettingsDetail(self: Any) {
+        try {
+            refreshConfig()
+            val device = findFieldValue(self, "mDevice") as? BluetoothDevice
+            val addresses = ArrayList<String?>()
+            try { addresses.add(device?.address) } catch (_: Throwable) {}
+            try {
+                addresses.add(
+                    device?.javaClass?.getMethod("getIdentityAddress")?.invoke(device) as? String,
+                )
+            } catch (_: Throwable) {}
+            val mac = EarphoneBattery.matchedMac(addresses, config.whitelist)
+            if (mac == null) {
+                reportSettingsDiag("detail:not-whitelisted")
+                return
+            }
+            val root = (findFieldValue(self, "mRootView") as? WeakReference<*>)
+                ?.get() as? View ?: run {
+                reportSettingsDiag("detail:no-root mac=$mac")
+                return
+            }
+            val views = settingsDetailViews(root)
+            if (views.all { it == null }) {
+                reportSettingsDiag("detail:no-views mac=$mac")
+                return
+            }
+            fun rawField(name: String): Int? =
+                (findFieldValue(self, name) as? Number)?.toInt()
+            val localSix = SettingsBattery.sixFromDetail(
+                rawField("mLeftBattery"), rawField("mRightBattery"), rawField("mBoxBattery"),
+                views[0]?.get(), views[1]?.get(), views[2]?.get(),
+            )
+            applySettingsDetailFill(views, mac, localSix, "battery-object")
+        } catch (t: Throwable) {
+            lge("settings detail fill failed", t)
+        }
+    }
+
+    /** 详情补值共同判定+落文本（权威连接态优先，部分照补、全断联 keep 门控）。 */
+    private fun applySettingsDetailFill(
+        views: List<SettingsTextRef?>, mac: String, localSix: List<Int>, from: String,
+    ) {
+        val auth = config.conn3For(mac)
+        val nowMs = System.currentTimeMillis()
+        val (mergedSix, connStateSrc) = ConnAuthority.mergeSix(localSix, auth, nowMs)
+        val anyReal = mergedSix.take(3).any { it in 0..100 }
+        val (frameworkConn, frameworkSrc) =
+            if (ConnAuthority.fresh(auth, nowMs) || anyReal) {
+                null to "skipped"
+            } else {
+                fusionConnectedDetail(mac)
+            }
+        val localConn = if (anyReal) true
+            else SettingsBattery.resolveConnected(frameworkConn, null)
+        val effConnected = ConnAuthority.connected(auth, nowMs, localConn).first
+        val connSrc = when {
+            ConnAuthority.fresh(auth, nowMs) -> connStateSrc
+            anyReal -> "local-real-slot"
+            else -> frameworkSrc
+        }
+        val (texts, reason) = SettingsBattery.detailTexts(
+            mergedSix,
+            parseTripleCsv(config.battery3For(mac)),
+            whitelisted = true,
+            batterySync = config.batterySync,
+            connected = effConnected,
+            batteryKeep = config.batteryKeep,
+            seenMask = ConnAuthority.seenMask(auth, nowMs),
+        )
+        reportSettingsDiag(
+            "detail:$reason mac=$mac conn=$effConnected connSrc=$connSrc " +
+                "connState=$connStateSrc localSix=$localSix from=$from",
+        )
+        if (texts == null) return
+        var applied = 0
+        for (i in 0..2) {
+            val text = texts[i] ?: continue
+            val ref = views[i] ?: continue
+            // 已是目标文本就不重复 setText（免触发重排与 setText 兜底）
+            if (ref.get() != text) {
+                ref.set(text)
+                applied++
+            }
+        }
+        lg("settings detail battery $mac: texts=$texts applied=$applied from=$from")
+    }
+
+    /** 从 MiEarphoneDeviceInfo 收集全部地址（getAddress + BLE/EDR 双地址）。 */
+    private fun earphoneAddresses(deviceInfo: Any?): List<String?> {
+        if (deviceInfo == null) return emptyList()
+        val out = ArrayList<String?>()
+        try {
+            out.add(deviceInfo.javaClass.getMethod("getAddress").invoke(deviceInfo) as? String)
+        } catch (_: Throwable) {}
+        val ext = findFieldValue(deviceInfo, "mBluetoothDeviceExt")
+        if (ext != null) {
+            for (m in listOf("getBleAddress", "getEdrAddress", "getAddress")) {
+                try {
+                    out.add(ext.javaClass.getMethod(m).invoke(ext) as? String)
+                } catch (_: Throwable) {}
+            }
+        }
+        return out
+    }
+
+    /** 当前活跃设备模型（DeviceManagerExtKt.getInstance(Companion) 反射链）。 */
+    private fun earphoneCurrentModel(cl: ClassLoader): Any? {
+        return try {
+            val dmCls = Class.forName("com.mi.earphone.device.manager.export.DeviceManager", false, cl)
+            val companion = dmCls.getField("Companion").get(null)
+            val extKt = Class.forName("com.mi.earphone.device.manager.export.DeviceManagerExtKt", false, cl)
+            val mgr = extKt.getMethod("getInstance", companion.javaClass).invoke(null, companion)
+            mgr?.javaClass?.getMethod("getCurrentActiveDeviceModel")?.invoke(mgr)
+        } catch (_: Throwable) { null }
+    }
+
+    /** 当前设备连接态：优先耳机 app 自己的 isDeviceConnected，
+     *  拿不到再退回框架连接态（fusionConnected），再不行未知。 */
+    private fun earphoneConnected(cl: ClassLoader, mac: String): Boolean? {
+        val model = earphoneCurrentModel(cl)
+        if (model != null) {
+            try {
+                val v = model.javaClass.getMethod("isDeviceConnected").invoke(model) as? Boolean
+                if (v != null) return v
+            } catch (_: Throwable) {}
+        }
+        return fusionConnected(mac)
+    }
+
+    /** 当前设备白名单 MAC（dealVisible 拦截用）：模型地址全查，
+     *  查不到退回最近一次电量事件的设备。 */
+    private fun earphoneCurrentMac(cl: ClassLoader): String? {
+        val model = earphoneCurrentModel(cl)
+        if (model != null) {
+            val addrs = ArrayList<String?>()
+            try {
+                addrs.add(model.javaClass.getMethod("getAddress").invoke(model) as? String)
+            } catch (_: Throwable) {}
+            val info = try {
+                model.javaClass.getMethod("getDeviceInfo").invoke(model)
+            } catch (_: Throwable) { null }
+            addrs.addAll(earphoneAddresses(info))
+            EarphoneBattery.matchedMac(addrs, config.whitelist)?.let { return it }
+        }
+        return earphoneLastMac
+    }
+
+    /** 补值判定（与融合中心一致）：返回填充结果与原因码。 */
+    private fun earphoneFill(mac: String?, six: List<Int>, connected: Boolean?):
+        Pair<FusionBatteryFill.Result?, String> {
+        if (!config.batterySync) return null to "sync-off"
+        if (mac == null) return null to "not-whitelisted"
+        val kept = parseTripleCsv(config.battery3For(mac)) ?: return null to "no-kept:$mac"
+        // 权威连接态优先（v2.14）：同融合/设置，部分连接不误判全断联
+        val auth = config.conn3For(mac)
+        val nowMs = System.currentTimeMillis()
+        val (mergedSix, connStateSrc) = ConnAuthority.mergeSix(six, auth, nowMs)
+        val effConnected = ConnAuthority.connected(auth, nowMs, connected).first
+        val filled = FusionBatteryFill.fill(
+            mergedSix, kept, whitelisted = true,
+            batterySync = true, connected = effConnected,
+            batteryKeep = config.batteryKeep,
+            seenMask = ConnAuthority.seenMask(auth, nowMs),
+        ) ?: return null to "no-fill:$mac six=$mergedSix conn=$effConnected " +
+            "keep=${config.batteryKeep} connState=$connStateSrc"
+        return filled to "filled:$mac mask=${filled.filledMask} v=${filled.values} " +
+            "connState=$connStateSrc"
+    }
+
+    /** 用填充值重渲染电量区并标「断」：构造 BatteryInfo 调私有 setView，
+     *  dealVisible 字段置 true 防 setChargingView 末尾藏区，最后强制可见。 */
+    private fun earphoneApplyFill(container: View, filled: FusionBatteryFill.Result): Int {
+        val v = filled.values // [盒,左,右,盒充,左充,右充]
+        try {
+            val biCls = Class.forName(
+                "com.mi.earphone.settings.ui.battery.BatteryInfo", false,
+                container.javaClass.classLoader,
+            )
+            val bi = biCls.getConstructor(
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+            ).newInstance(v[1], v[2], v[0], v[4] != 0, v[5] != 0, v[3] != 0)
+            var cls: Class<*>? = container.javaClass
+            while (cls != null) {
+                try {
+                    val f = cls.getDeclaredField("dealVisible")
+                    f.isAccessible = true
+                    f.setBoolean(container, true)
+                    break
+                } catch (_: Throwable) { cls = cls.superclass }
+            }
+            val setView = container.javaClass.getDeclaredMethod("setView", biCls)
+            setView.isAccessible = true
+            setView.invoke(container, bi)
+        } catch (t: Throwable) {
+            lge("earphone apply fill failed", t)
+            return 0
+        }
+        container.visibility = View.VISIBLE
+        return fusionMarkPercentTexts(container, listOf(
+            "chargeLPercentView", "chargeRPercentView", "chargeBoxPercentView",
+        ), filled.filledMask)
+    }
+
+    private fun hookEarphoneBattery(cl: ClassLoader) {
+        val nData = hookAll(cl, "com.mi.earphone.settings.ui.battery.BatteryInfoContainer",
+            { m -> m.name == "onBatteryChanged" && m.parameterTypes.size == 1 },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        // 先走原逻辑：连接时显示完全不碰，断联时它会把电量区
+                        // 藏掉，随后我们再填充覆盖
+                        val result = chain.proceed(chain.args.toTypedArray())
+                        try {
+                            refreshConfig()
+                            val info = chain.args.getOrNull(0)
+                            val deviceInfo = info?.let {
+                                try {
+                                    it.javaClass.getMethod("getMiEarphoneDeviceInfo").invoke(it)
+                                } catch (_: Throwable) { null }
+                            }
+                            val mac = EarphoneBattery.matchedMac(
+                                earphoneAddresses(deviceInfo), config.whitelist,
+                            )
+                            // infoList -> 三槽读数（index 0=左 1=右 2=盒）
+                            var l: Int? = null; var r: Int? = null; var b: Int? = null
+                            var lc = false; var rc = false; var bc = false
+                            val list = info?.let {
+                                try {
+                                    it.javaClass.getMethod("getInfoList").invoke(it) as? List<*>
+                                } catch (_: Throwable) { null }
+                            }
+                            if (list != null) {
+                                for (e in list) {
+                                    if (e == null) continue
+                                    val idx = try {
+                                        (e.javaClass.getMethod("getIndex").invoke(e) as? Number)?.toInt()
+                                    } catch (_: Throwable) { null } ?: continue
+                                    val volt = try {
+                                        (e.javaClass.getMethod("getVoltage").invoke(e) as? Number)?.toInt()
+                                    } catch (_: Throwable) { null }
+                                    val charge = try {
+                                        e.javaClass.getMethod("isCharge").invoke(e) as? Boolean
+                                    } catch (_: Throwable) { null } ?: false
+                                    when (idx) {
+                                        0 -> { l = volt; lc = charge }
+                                        1 -> { r = volt; rc = charge }
+                                        2 -> { b = volt; bc = charge }
+                                    }
+                                }
+                            }
+                            val six = EarphoneBattery.six(l, r, b, lc, rc, bc)
+                            if (mac != null) {
+                                earphoneLastSix = six
+                                earphoneLastMac = mac
+                            }
+                            val allInvalid = (0..2).all { six[it] !in 0..100 }
+                            val connected = if (allInvalid && mac != null) {
+                                earphoneConnected(cl, mac)
+                            } else null
+                            val (filled, reason) = earphoneFill(mac, six, connected)
+                            if (filled == null) {
+                                reportEarphoneDiag(reason)
+                                return result
+                            }
+                            val container = chain.thisObject as? View ?: return result
+                            val marked = earphoneApplyFill(container, filled)
+                            lg("earphone battery filled $mac mask=${filled.filledMask} marked=$marked")
+                            reportEarphoneDiag("$reason marked=$marked")
+                        } catch (t: Throwable) {
+                            lge("earphone onBatteryChanged hook failed", t)
+                        }
+                        return result
+                    }
+                }
+            })
+        // 片段刷新按连接态 dealVisible(false) 会把刚补的显示藏回去：
+        // 补值成立时改 true 并重新填充；不成立（骨传导/非白名单/开关关）
+        // 原样放行。
+        val nVis = hookAll(cl, "com.mi.earphone.settings.ui.battery.BatteryInfoContainer",
+            { m -> m.name == "dealVisible" && m.parameterTypes.size == 1 },
+            {
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val want = chain.args.getOrNull(0) as? Boolean
+                        if (want != false) return chain.proceed(chain.args.toTypedArray())
+                        try {
+                            refreshConfig()
+                            val mac = earphoneCurrentMac(cl)
+                            val six = earphoneLastSix ?: listOf(-1, -1, -1, 0, 0, 0)
+                            val allInvalid = (0..2).all { six[it] !in 0..100 }
+                            val connected = if (allInvalid && mac != null) {
+                                earphoneConnected(cl, mac)
+                            } else null
+                            val (filled, reason) = earphoneFill(mac, six, connected)
+                            if (filled == null) {
+                                reportEarphoneDiag("dealVisible-hide $reason")
+                                return chain.proceed(chain.args.toTypedArray())
+                            }
+                            val result = chain.proceed(arrayOf<Any?>(true))
+                            val container = chain.thisObject as? View
+                            if (container != null) {
+                                val marked = earphoneApplyFill(container, filled)
+                                reportEarphoneDiag("dealVisible-keep $reason marked=$marked")
+                            }
+                            return result
+                        } catch (t: Throwable) {
+                            lge("earphone dealVisible hook failed", t)
+                        }
+                        return chain.proceed(chain.args.toTypedArray())
+                    }
+                }
+            })
+        lg("earphone hooks installed data=$nData vis=$nVis pkg=$targetPackage")
+        // 安装结果回传诊断+心跳（appContext 可能还没就绪，延后一拍再发）
+        Thread {
+            try {
+                // appContext 可能晚就绪：重试到发出去为止（最多约 30 秒），
+                // 别像 v2.8 那样一发丢了就再没心跳
+                repeat(15) {
+                    Thread.sleep(2_000L)
+                    ensureConfigBus()
+                    if (appContext != null) {
+                        refreshConfig(force = true)
+                        reportEarphoneDiag("installed data=$nData vis=$nVis", force = true)
+                        return@Thread
+                    }
+                }
+            } catch (_: Throwable) {}
+        }.apply { isDaemon = true; name = "mcf-earphone-diag" }.start()
     }
 
     // ------------------------------------------------------------ layer 1: startActivity
@@ -1724,30 +3288,6 @@ class MiConnectModule : XposedModule() {
         hookAll(cl, "android.content.ContextWrapper", filter, mk)
         hookAll(cl, "android.app.ContextImpl", filter, mk)
         hookAll(cl, "android.app.Activity", filter, mk)
-    }
-
-    /** 电量探针（仅 debug）：把弹窗 intent 的全部 extras 打进日志，定位电量字段的位置。 */
-    private fun dumpIntentExtras(intent: Intent) {
-        try {
-            val cls = intent.component?.className ?: intent.action ?: "?"
-            val extras = intent.extras
-            if (extras == null) {
-                lg("intentprobe $cls extras=null")
-                return
-            }
-            val sb = StringBuilder("intentprobe $cls extras:")
-            for (k in extras.keySet()) {
-                val v = try { extras.get(k) } catch (_: Throwable) { null }
-                val s = when (v) {
-                    is ByteArray -> "hex:" + v.joinToString("") { "%02x".format(it) }.take(440)
-                    is IntArray -> v.joinToString(",", "[", "]")
-                    is Array<*> -> v.joinToString(",", "[", "]") { it?.toString() ?: "null" }
-                    else -> v?.toString()?.replace('\n', ' ')?.take(800) ?: "null"
-                }
-                sb.append("\n  ").append(k).append('=').append(s)
-            }
-            lg(sb.toString().take(6000))
-        } catch (_: Throwable) {}
     }
 
     // ------------------------------------------------------------ layer 2: notifications (per-device, not global)
@@ -1855,6 +3395,11 @@ class MiConnectModule : XposedModule() {
                         if (view != null) {
                             val texts = ArrayList<String>()
                             collectTexts(view, texts, 0)
+                            // 无文字且没设背景：既不可能是耳机弹窗文字、
+                            // 也无背景可贴，跳过关键词/MAC 扫描
+                            if (texts.isEmpty() && config.bgMap.isEmpty()) {
+                                return chain.proceed(chain.args.toTypedArray())
+                            }
                             val joined = texts.joinToString(" ").lowercase()
                             val earbudish = joined.contains("buds") || joined.contains("earbud") ||
                                 joined.contains("airdots") || joined.contains("flipbuds") ||
@@ -1925,18 +3470,32 @@ class MiConnectModule : XposedModule() {
     // run()，弹窗在源头不会被触发，同时把设备记进 recent 缓存供悬浮窗层关联。
     // 有序广播（mCurOrdered）不拦，避免广播队列等超时，交给悬浮窗层处理。
 
+    /** 反射字段缓存（类+字段名 -> Field，null=确认没有）：广播分发层
+     *  每条广播都要读 mCurOrdered/mCurIntent，不缓存就是每条广播
+     *  两次 getDeclaredField 全层级查找。synchronized HashMap 允许
+     *  存 null 负缓存（ConcurrentHashMap 存 null 会抛 NPE，v2.21 教训）。 */
+    private val fieldCache = HashMap<Pair<Class<*>, String>, java.lang.reflect.Field?>()
+
     private fun findFieldValue(obj: Any, name: String): Any? {
-        var cls: Class<*>? = obj.javaClass
-        while (cls != null) {
-            try {
-                val f = cls.getDeclaredField(name)
-                f.isAccessible = true
-                return f.get(obj)
-            } catch (_: Throwable) {
-                cls = cls.superclass
+        val key = obj.javaClass to name
+        val field = synchronized(fieldCache) {
+            if (fieldCache.containsKey(key)) {
+                fieldCache[key]
+            } else {
+                var found: java.lang.reflect.Field? = null
+                var cls: Class<*>? = obj.javaClass
+                while (cls != null && found == null) {
+                    try {
+                        found = cls.getDeclaredField(name).apply { isAccessible = true }
+                    } catch (_: Throwable) {
+                        cls = cls.superclass
+                    }
+                }
+                fieldCache[key] = found
+                found
             }
-        }
-        return null
+        } ?: return null
+        return try { field.get(obj) } catch (_: Throwable) { null }
     }
 
     private fun hookBroadcastDispatch(cl: ClassLoader) {
@@ -1950,24 +3509,26 @@ class MiConnectModule : XposedModule() {
                             if (self != null) {
                                 val ordered = findFieldValue(self, "mCurOrdered") as? Boolean ?: false
                                 val intent = findFieldValue(self, "mCurIntent") as? Intent
-                                if (config.debug && intent != null) {
-                                    val act = intent.action ?: ""
-                                    if (act.contains("bluetooth", true) &&
-                                        (act.contains("ACL") || act.contains("CONNECTION_STATE") ||
-                                            act.contains("BATTERY"))
-                                    ) {
-                                        dumpIntentExtras(intent)
-                                    }
-                                }
-                                if (!ordered && intent != null) {
+                                // 无 extras 的广播不可能带设备信息，跳过解析
+                                // （蓝牙进程广播量大，省每条的 DeviceProbe 开销）
+                                if (!ordered && intent != null &&
+                                    (intent.extras?.isEmpty == false || intent.dataString != null)
+                                ) {
                                     val raw = DeviceProbe.fromIntent(intent, sitePopup = false)
                                     if ((raw.mac != null || raw.deviceName != null) && raw.xiaomiEarbud) {
                                         val probe = raw.copy(
                                             popupContext = true,
                                             strongDiscovery = raw.strongDiscovery || raw.bonded == false,
                                         )
-                                        if (decide(probe, "broadcast:${intent.action}") == Decision.BLOCK) {
-                                            lg("broadcast blocked action=${intent.action} mac=${probe.mac}")
+                                        val (bd, breason) = decideSource(probe, "broadcast:${intent.action}")
+                                        if (bd == Decision.BLOCK) {
+                                            lg("broadcast blocked action=${intent.action} mac=${probe.mac} reason=$breason")
+                                            // 跳过 run() 就得替它把 PendingResult 收尾，
+                                            // 否则广播队列挂着等超时
+                                            try {
+                                                val pr = findFieldValue(self, "mPendingResult")
+                                                pr?.javaClass?.getMethod("finish")?.invoke(pr)
+                                            } catch (_: Throwable) {}
                                             return null
                                         }
                                     } else {
@@ -2024,6 +3585,9 @@ class MiConnectModule : XposedModule() {
 
     private fun defaultFor(type: Class<*>): Any? = when (type) {
         java.lang.Boolean.TYPE -> false
+        java.lang.Byte.TYPE -> 0.toByte()
+        java.lang.Short.TYPE -> 0.toShort()
+        java.lang.Character.TYPE -> '\u0000'
         java.lang.Integer.TYPE -> 0
         java.lang.Long.TYPE -> 0L
         java.lang.Float.TYPE -> 0f
@@ -2034,7 +3598,17 @@ class MiConnectModule : XposedModule() {
     private fun hookDiscoveredClasses(cl: ClassLoader, pkg: String) {
         Thread {
             try {
-                val names = enumerateClassNames(cl)
+                // 真目标优先：旧版 HashSet 序下真 ScanCallback/fastconnect 类
+                // 可能排在 48 上限之外永远装不上
+                val names = enumerateClassNames(cl).sortedBy {
+                    val l = it.lowercase()
+                    when {
+                        l.contains("fastconnect") || l.contains("fast_connect") -> 0
+                        l.endsWith("scancallback") -> 1
+                        l.contains("scan") -> 2
+                        else -> 3
+                    }
+                }
                 var hooked = 0
                 for (name in names) {
                     if (hooked >= 48) break
@@ -2056,7 +3630,7 @@ class MiConnectModule : XposedModule() {
                                                         val r = chain.args.getOrNull(1) as? android.bluetooth.le.ScanResult
                                                         val probe = DeviceProbe.fromScanResult(r)
 if ((probe.mac != null || probe.deviceName != null) &&
-                                                            decide(probe, "scanResult") == Decision.BLOCK
+                                                            decideSource(probe, "scanResult").first == Decision.BLOCK
                                                         ) {
                                                             return null
                                                         }
@@ -2076,7 +3650,7 @@ if ((probe.mac != null || probe.deviceName != null) &&
                                                             val kept = list.filter { r ->
                                                                 val probe = DeviceProbe.fromScanResult(r)
                                                                 (probe.mac == null && probe.deviceName == null) ||
-                                                                    decide(probe, "scanBatch") != Decision.BLOCK
+                                                                    decideSource(probe, "scanBatch").first != Decision.BLOCK
                                                             }
                                                             if (kept.size != list.size) {
                                                                 val args = chain.args.toTypedArray()
@@ -2111,7 +3685,7 @@ if (!(mn.contains("show") || mn.contains("popup") || mn.contains("dialog") ||
                                             try {
                                                 val probe = DeviceProbe.fromValues(true, chain.args)
                                                 if ((probe.mac != null || probe.deviceName != null || probe.xiaomiEarbud) &&
-                                                    decide(probe, "fastconnect:$name.${m.name}") == Decision.BLOCK
+                                                    decideSource(probe, "fastconnect:$name.${m.name}").first == Decision.BLOCK
                                                 ) {
                                                     return defaultFor(m.returnType)
                                                 }
@@ -2625,6 +4199,7 @@ private class LazyFrames private constructor(
             synchronized(zipLock) {
                 val e = try { zf.getEntry(entryNames[i]) } catch (_: Throwable) { null }
                     ?: return null
+                if (e.size > 16L * 1024 * 1024) return null // 单条目上限，防异常帧包爆内存
                 return try {
                     zf.getInputStream(e).use { it.readBytes() }
                 } catch (_: Throwable) {
@@ -2872,15 +4447,17 @@ private class ClippedBgDrawable(
     }
 
     override fun onBoundsChange(bounds: Rect) {
-        super.onBoundsChange(bounds)
-        path.reset()
-        if (bounds.width() > 0 && bounds.height() > 0) {
-            path.addRoundRect(
-                bounds.left.toFloat(), bounds.top.toFloat(),
-                bounds.right.toFloat(), bounds.bottom.toFloat(),
-                radii, Path.Direction.CW,
-            )
-        }
+        try {
+            super.onBoundsChange(bounds)
+            path.reset()
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                path.addRoundRect(
+                    bounds.left.toFloat(), bounds.top.toFloat(),
+                    bounds.right.toFloat(), bounds.bottom.toFloat(),
+                    radii, Path.Direction.CW,
+                )
+            }
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -2900,6 +4477,13 @@ private class ClippedBgDrawable(
     }
 
     override fun draw(canvas: Canvas) {
+        // 渲染异常不许漏进宿主：整个绘制包 try，失败就空画一帧
+        try {
+            drawInner(canvas)
+        } catch (_: Throwable) {}
+    }
+
+    private fun drawInner(canvas: Canvas) {
         val b = bounds
         if (b.width() <= 0 || b.height() <= 0) return
         // 启动自愈：贴图/可见性回调时序不对、动画没被拉起来时，draw 发现就补启动
@@ -2972,11 +4556,11 @@ private class ClippedBgDrawable(
     }
 
     override fun setAlpha(alpha: Int) {
-        animated?.alpha = alpha
+        try { animated?.alpha = alpha } catch (_: Throwable) {}
     }
 
     override fun setColorFilter(colorFilter: ColorFilter?) {
-        animated?.colorFilter = colorFilter
+        try { animated?.colorFilter = colorFilter } catch (_: Throwable) {}
     }
 
     @Suppress("DEPRECATION")
@@ -2988,14 +4572,14 @@ private class ClippedBgDrawable(
     }
 
     override fun invalidateDrawable(who: Drawable) {
-        invalidateSelf()
+        try { invalidateSelf() } catch (_: Throwable) {}
     }
 
     override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
-        scheduleSelf(what, `when`)
+        try { scheduleSelf(what, `when`) } catch (_: Throwable) {}
     }
 
     override fun unscheduleDrawable(who: Drawable, what: Runnable) {
-        unscheduleSelf(what)
+        try { unscheduleSelf(what) } catch (_: Throwable) {}
     }
 }

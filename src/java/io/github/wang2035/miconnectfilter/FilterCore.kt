@@ -8,17 +8,16 @@ import java.io.File
  * 判定原则（按顺序，命中即返回）：
  *  1) 模块未启用 -> PASS（不干预）
  *  2) 临时放行窗口内（添加新设备用，最长 5 分钟）-> ALLOW
- *  3) 设备已在系统蓝牙配对表里（bonded）-> ALLOW
- *     —— 已配对耳机的开盖动画 / 降噪卡片 / 跨设备流转都走这条，永不拦截。
+ *  3) 已配对（bonded）：弹窗场景 + 小米系耳机 + MAC 已知 + 不在白名单 -> BLOCK
+ *     （严格白名单写死、无开关，用户拍板）；其余已配对场景一律 ALLOW，
+ *     开盖动画 / 降噪卡片 / 跨设备流转不受影响。
  *  4) MAC 在白名单 -> ALLOW
- *  5) 是「发现/快连弹窗」场景，且能识别为小米系耳机，且未配对、未进白名单 -> BLOCK
- *     MAC 拿不到时，只有强发现信号（扫描回调/发现广播带着 BOND_NONE 设备）才 BLOCK，
- *     拿不准一律 PASS，避免误伤已配对设备的弹窗。
- *  6) 其它 -> PASS
+ *  5) 非弹窗场景 -> PASS；非小米系耳机 -> PASS
+ *  6) 弹窗场景 + 小米系耳机 + 未确认配对 + 不在白名单：MAC 已知 -> BLOCK；
+ *     MAC 拿不到时只有强发现信号才 BLOCK，拿不准一律 PASS。
  *
- * 本核心只做判定，不碰 MiLink、不碰通知权限、不做全局拦截；
- * 是否拦截由调用方（hook 层）按返回的 BLOCK 执行，且只作用于
- * com.miui.connectionshare 进程内带设备信息的弹窗入口。
+ * 本核心只做判定；是否拦截由调用方（hook 层）按返回的 BLOCK 执行，
+ * 只作用于 Targets 四个目标进程内带设备信息的弹窗入口。
  */
 enum class Decision { ALLOW, BLOCK, PASS }
 
@@ -90,6 +89,99 @@ data class BgOpt(
     }
 }
 
+/** 蓝牙进程权威连接态（v2.14）：左/右/盒槽值 -1 = 该部位断开，
+ *  0..100 = 真实电量；tsMs 为蓝牙进程上报时刻（防陈旧）。
+ *  seenMask（v2.22）：本轮连接会话里出现过真实值的部位掩码
+ *  （bit0=盒 bit1=左 bit2=右）。耳机拿出来关盖太快、手机还没连上
+ *  就关盖时，连接里只有耳机（或单只），盒/另一只从未出现过——
+ *  这类部位不许用保住的旧值补「断」，只有本轮见过真实值、之后
+ *  断开的部位才补。旧格式无 seenMask 时默认全见过（不门控）。 */
+data class ConnState(
+    val left: Int, val right: Int, val box: Int, val tsMs: Long,
+    val seenMask: Int = 0b111,
+) {
+    /** 真实槽掩码（bit0=盒 bit1=左 bit2=右，与 FusionBatteryFill 一致）。 */
+    val realMask: Int
+        get() = (if (box in 0..100) 1 else 0) or
+            (if (left in 0..100) 2 else 0) or
+            (if (right in 0..100) 4 else 0)
+    val anyReal: Boolean get() = realMask != 0
+    val allReal: Boolean get() = realMask == 0b111
+}
+
+/**
+ * 权威连接态裁决（v2.14，纯逻辑可 JVM 测）。右耳连着、左耳与盒断开时，
+ * 设置/融合/耳机各进程拿到全 -1 或残留旧值，误判全断联，keep 关就不
+ * 显示（真机实证）。蓝牙进程卡帖三值（raw=255,100,255）才是权威：
+ * 新鲜（5 分钟内）时以它为准合并六元表与连接态——部分连接缺位照补
+ * 不受 keep 挡，确认全断联才走 keep 门控；过期/无状态回退本地判定。
+ */
+object ConnAuthority {
+    const val MAX_AGE_MS = 5L * 60_000L
+
+    fun fresh(state: ConnState?, nowMs: Long): Boolean =
+        state != null && nowMs - state.tsMs in 0..MAX_AGE_MS
+
+    /**
+     * 合并六元表 [盒,左,右,盒充,左充,右充]：新鲜时权威槽覆盖本地
+     * （真实槽用权威值、断开槽强制 -1，治 metadata 残留旧值）；
+     * 充电标志保留本地（权威态不带充电信息）。返回 (六元表, 来源)。
+     */
+    fun mergeSix(localSix: List<Int>, state: ConnState?, nowMs: Long): Pair<List<Int>, String> {
+        if (!fresh(state, nowMs)) {
+            return localSix to if (state == null) "local" else "stale"
+        }
+        val st = state!!
+        val six = listOf(
+            st.box, st.left, st.right,
+            localSix.getOrElse(3) { 0 }, localSix.getOrElse(4) { 0 }, localSix.getOrElse(5) { 0 },
+        )
+        val src = when {
+            st.allReal -> "auth-full"
+            st.anyReal -> "auth-partial"
+            else -> "auth-none"
+        }
+        return six to src
+    }
+
+    /** 补值 seen 门控掩码：新鲜权威态才门控，过期/无状态不门控
+     *  （全见过），防进程重启/状态陈旧时把该显示的也挡掉。 */
+    fun seenMask(state: ConnState?, nowMs: Long): Int =
+        if (fresh(state, nowMs)) state!!.seenMask and 0b111 else 0b111
+
+    /**
+     * 会话 seen 累积（蓝牙进程上报时算）：会话以全断联→连接为界——
+     * 上一状态确认全断联（或无状态）时新连接重置 seen 为当前真实槽；
+     * 连接中 seen 只增不减；全断联时保留 seen（全断联保留显示靠它，
+     * 下一轮连接才重置）。上一状态过期但仍有真实槽时继承 seen：
+     * 佩戴中长时间无卡帖不算新会话，别把开盖时见过的盒清掉。
+     */
+    fun nextSeen(prev: ConnState?, realMask: Int): Int = when {
+        realMask == 0 -> prev?.seenMask ?: 0b111
+        prev == null || !prev.anyReal -> realMask
+        else -> (prev.seenMask or realMask) and 0b111
+    }
+
+    /** 连接态裁决：新鲜时任一真实槽 = 已连接（部分或全），全断开 = false；
+     *  过期/无状态回退本地判定。返回 (connected, 来源)。 */
+    fun connected(
+        state: ConnState?,
+        nowMs: Long,
+        local: Boolean?,
+    ): Pair<Boolean?, String> {
+        if (!fresh(state, nowMs)) {
+            return local to if (state == null) "local" else "stale"
+        }
+        val st = state!!
+        val src = when {
+            st.allReal -> "auth-full"
+            st.anyReal -> "auth-partial"
+            else -> "auth-none"
+        }
+        return st.anyReal to src
+    }
+}
+
 data class FilterConfig(
     val enabled: Boolean = true,
     val whitelist: Set<String> = emptySet(),
@@ -103,32 +195,35 @@ data class FilterConfig(
     val bgMap: Map<String, Long> = emptyMap(),
     /** 每张背景图的播放/显示选项（模式/速度/区域），key 同 bgMap。 */
     val bgOpts: Map<String, BgOpt> = emptyMap(),
-    /** 弹窗字体颜色：0=系统（跟随系统深色/浅色，不改） 1=白字 2=黑字。 */
-    val fontColor: Int = 0,
-    /** 最后捕获的框架电量：key = MAC 去分隔符大写，value = 0-100。断联后框架读不到电量时用它顶。 */
-    val battery: Map<String, Int> = emptyMap(),
-    /** 电量同步总开关（默认开）：捕获、框架注入、断联保住三值缓存都受它控制，关了全部停。 */
+    /** 电量同步总开关（默认开）：捕获、断联保住三值、通知/融合中心补值都受它控制，关了全部停。 */
     val batterySync: Boolean = true,
     /** 最后捕获的三值电量：key = MAC 去分隔符大写，value = "左,右,盒"（每值 0-100）。
-     *  同步到蓝牙栈进程后写进蓝牙框架（AdapterService.storeDeviceBattery）。 */
+     *  通知栏卡片与融合中心缺位补值都读这份。 */
     val battery3: Map<String, String> = emptyMap(),
     /** 全断联（耳机全回仓关盖）后依旧显示断联时电量（默认开）：关了则全断联时恢复原样，
-     *  框架与缓存的清除不再拦截、框架也不再写入、显示标明停。受 batterySync 前提控制。 */
+     *  缓存清除不再拦截、通知卡不保留、融合中心全断联不补。受 batterySync 前提控制。 */
     val batteryKeep: Boolean = true,
+    /** 配置序号（设置页每次同步递增）：广播/am 两条通道到达顺序不定，
+     *  目标进程凭它丢弃迟到的旧配置，防旧覆盖新。0 = 无序号（旧文件/缓存）。 */
+    val seq: Long = 0L,
+    /** 蓝牙进程权威连接态（v2.14）：key = MAC 去分隔符大写，
+     *  value = "左,右,盒,时间戳ms"，槽值 -1 = 该部位断开/无效，
+     *  0..100 = 真实值。设置/融合/耳机各进程只看自己数据会误判：
+     *  右耳连着、左耳与盒断开时它们拿到全 -1，以为全断联，keep 关
+     *  就不显示；蓝牙进程的卡帖三值才是权威，部分连接据此判定。 */
+    val conn3: Map<String, String> = emptyMap(),
 ) {
     fun isBypassActive(nowMs: Long): Boolean = bypassUntilMs > nowMs
-
-    /** 这台设备最后捕获的框架电量；没捕获过返回 null。 */
-    fun batteryLevelFor(mac: String?): Int? = MacUtil.keyOf(mac)?.let { battery[it] }
 
     /** 这台设备最后捕获的三值电量 "左,右,盒"；没捕获过返回 null。 */
     fun battery3For(mac: String?): String? = MacUtil.keyOf(mac)?.let { battery3[it] }
 
+    /** 蓝牙进程权威连接态；没上报过返回 null。 */
+    fun conn3For(mac: String?): ConnState? =
+        MacUtil.keyOf(mac)?.let { conn3[it] }?.let { parseConnState(it) }
+
     /** 某张背景图的选项（没设过用默认：循环、原速、居中填满）。 */
     fun bgOptFor(key: String): BgOpt = bgOpts[key] ?: BgOpt.DEFAULT
-
-    /** 这台设备的弹窗该用哪张背景图：专属优先，其次全部设备；都没有返回 null。 */
-    fun bgKeyFor(mac: String?): String? = bgKeysFor(mac).firstOrNull()
 
     /** 候选 key 顺序：专属在前、"all" 兜底。专属图被删/拉不到时 hook 按序回退。 */
     fun bgKeysFor(mac: String?): List<String> {
@@ -167,26 +262,6 @@ data class FilterConfig(
                 .sortedBy { it.key }
                 .joinToString(",") { "${it.key}:${it.value}" }
 
-        /** "AABBCC112233:85,..." <-> 电量表（key 同 bg_map 的设备 key）。 */
-        fun parseBatteryMap(text: String?): Map<String, Int> {
-            if (text.isNullOrBlank()) return emptyMap()
-            val out = LinkedHashMap<String, Int>()
-            for (part in text.split(',', ';', ' ')) {
-                val p = part.trim()
-                if (p.isEmpty()) continue
-                val i = p.lastIndexOf(':')
-                if (i <= 0) continue
-                val key = p.substring(0, i).trim().uppercase()
-                if (!key.matches(Regex("^[0-9A-F]{12}$"))) continue
-                val v = p.substring(i + 1).toIntOrNull() ?: continue
-                if (v in 0..100) out[key] = v
-            }
-            return out
-        }
-
-        fun renderBatteryMap(map: Map<String, Int>): String =
-            map.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }
-
         /** 三值电量表文本形式：KEY12:左,右,盒;KEY12:左,右,盒（每值 0-100，非法条目丢弃）。 */
         fun parseBattery3Map(csv: String): Map<String, String> {
             if (csv.isBlank()) return emptyMap()
@@ -195,11 +270,13 @@ data class FilterConfig(
                 val kv = part.split(':', limit = 2)
                 if (kv.size != 2) continue
                 val key = kv[0].trim().uppercase()
-                val nums = kv[1].split(',').mapNotNull { it.trim().toIntOrNull() }
+                // 按位解析不许 mapNotNull 丢坏 token：丢一位后面两位就错位接受。
+                // 充电 bit（0x80）掩掉后接受，不整条丢弃。
+                val raw = kv[1].split(',').map { it.trim().toIntOrNull() }
                 if (key.length == 12 && key.all { it.isDigit() || it in 'A'..'F' } &&
-                    nums.size == 3 && nums.all { it in 0..100 }
+                    raw.size == 3 && raw.all { it != null && (it and 0x7F) in 0..100 }
                 ) {
-                    out[key] = nums.joinToString(",")
+                    out[key] = raw.joinToString(",") { ((it ?: 0) and 0x7F).toString() }
                 }
             }
             return out
@@ -208,23 +285,63 @@ data class FilterConfig(
         fun renderBattery3Map(map: Map<String, String>): String =
             map.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value}" }
 
-        /** 框架 storeDeviceBattery 的电量串：左/右/盒各两位十六进制（百分值），非法返回 null。 */
-        /** 三值派生的框架单值：左右取较小者（0 视为缺失、忽略），向上取整到十位，
-         *  与框架 AdapterService.getLeAudioBatteryLevel 的规则一致；解析不了返回 null。 */
-        fun battery3DerivedLevel(csv: String?): Int? {
-            if (csv.isNullOrBlank()) return null
-            val parts = csv.split(',').mapNotNull { it.trim().toIntOrNull() }
-            if (parts.size < 2) return null
-            val present = listOf(parts[0], parts[1]).filter { it > 0 }
-            if (present.isEmpty()) return null
-            val base = present.min()
-            return ((base + 9) / 10 * 10).coerceAtMost(100)
+        /** 权威连接态表文本形式：KEY12:左,右,盒,时间戳ms;...（槽 -1=断开）。 */
+        fun parseConn3Map(csv: String): Map<String, String> {
+            if (csv.isBlank()) return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            for (part in csv.split(';')) {
+                val kv = part.split(':', limit = 2)
+                if (kv.size != 2) continue
+                val key = kv[0].trim().uppercase()
+                if (key.length != 12 || !key.all { it.isDigit() || it in 'A'..'F' }) continue
+                val st = parseConnState(kv[1].trim()) ?: continue
+                out[key] = renderConnState(st)
+            }
+            return out
         }
 
-        fun battery3Hex(csv: String): String? {
-            val nums = csv.split(',').mapNotNull { it.trim().toIntOrNull() }
-            if (nums.size != 3 || nums.any { it !in 0..100 }) return null
-            return nums.joinToString("") { "%02x".format(it) }
+        fun renderConn3Map(map: Map<String, String>): String =
+            map.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value}" }
+
+        fun parseConnState(text: String): ConnState? {
+            val p = text.split(',').map { it.trim() }
+            // 4 段旧格式（无 seenMask）与 5 段新格式都认
+            if (p.size != 4 && p.size != 5) return null
+            val l = p[0].toIntOrNull() ?: return null
+            val r = p[1].toIntOrNull() ?: return null
+            val b = p[2].toIntOrNull() ?: return null
+            val ts = p[3].toLongOrNull() ?: return null
+            val seen = if (p.size == 5) p[4].toIntOrNull() ?: return null else 0b111
+            if (listOf(l, r, b).any { it !in -1..100 } || ts <= 0L) return null
+            if (seen !in 0..0b111) return null
+            return ConnState(l, r, b, ts, seen)
+        }
+
+        fun renderConnState(st: ConnState): String =
+            "${st.left},${st.right},${st.box},${st.tsMs},${st.seenMask and 0b111}"
+
+        /** 两份连接态表按时间戳合并：同设备新者胜，防旧广播覆盖新状态。 */
+        fun mergeConn3(
+            local: Map<String, String>,
+            incoming: Map<String, String>,
+        ): Map<String, String> {
+            if (local.isEmpty()) return incoming
+            if (incoming.isEmpty()) return local
+            val out = LinkedHashMap(incoming)
+            for ((k, v) in local) {
+                val lt = parseConnState(v)?.tsMs ?: continue
+                val it2 = out[k]?.let { parseConnState(it)?.tsMs } ?: -1L
+                if (lt > it2) out[k] = v
+            }
+            return out
+        }
+
+        /** bypass_until 上限钳制：临时放行最长 5 分钟，配置文件写坏/被改成
+         *  远期时间戳时不许变成永久放行（conf 文件权限 644，防误改防伪造）。 */
+        fun clampBypass(untilMs: Long): Long {
+            if (untilMs <= 0L) return 0L
+            val cap = System.currentTimeMillis() + FilterCore.MAX_BYPASS_MINUTES * 60_000L
+            return minOf(untilMs, cap)
         }
 
         fun parse(text: String): FilterConfig {
@@ -234,11 +351,11 @@ data class FilterConfig(
             var debug = false
             var bgMap: Map<String, Long> = emptyMap()
             var bgOpts: Map<String, BgOpt> = emptyMap()
-            var fontColor = 0
-            var battery: Map<String, Int> = emptyMap()
             var batterySync = true
             var batteryKeep = true
             var battery3: Map<String, String> = emptyMap()
+            var conn3: Map<String, String> = emptyMap()
+            var seq = 0L
             for (raw in text.lineSequence()) {
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith("#")) continue
@@ -254,11 +371,11 @@ data class FilterConfig(
                     "debug" -> debug = (value == "1" || value.equals("true", true))
                     "bg_map" -> bgMap = parseBgMap(value)
                     "bg_opts" -> bgOpts = BgOpt.parseMap(value)
-                    "font_color" -> fontColor = (value.toIntOrNull() ?: 0).coerceIn(0, 2)
-                    "battery" -> battery = parseBatteryMap(value)
                     "battery_sync" -> batterySync = (value == "1" || value.equals("true", true))
                     "battery_keep" -> batteryKeep = (value == "1" || value.equals("true", true))
                     "battery3" -> battery3 = parseBattery3Map(value)
+                    "conn3" -> conn3 = parseConn3Map(value)
+                    "seq" -> seq = (value.toLongOrNull() ?: 0L).coerceAtLeast(0L)
                     // v1.21 的单图写法，读到就当「全部设备」
                     "bg_version" -> {
                         val v = value.toLongOrNull() ?: 0L
@@ -266,24 +383,24 @@ data class FilterConfig(
                     }
                 }
             }
-            return FilterConfig(enabled, wl, bypass, debug, bgMap, bgOpts, fontColor, battery, batterySync, battery3, batteryKeep)
+            return FilterConfig(enabled, wl, clampBypass(bypass), debug, bgMap, bgOpts, batterySync, battery3, batteryKeep, seq, conn3)
         }
 
         /** 广播通道用的构造：入参来自 Intent extras，已在 UI 侧算好。 */
-        fun of(enabled: Boolean, whitelistCsv: String, bypassUntilMs: Long, debug: Boolean, bgMapCsv: String = "", bgOptsCsv: String = "", fontColor: Int = 0, batteryCsv: String = "", batterySync: Boolean = true, battery3Csv: String = "", batteryKeep: Boolean = true): FilterConfig =
+        fun of(enabled: Boolean, whitelistCsv: String, bypassUntilMs: Long, debug: Boolean, bgMapCsv: String = "", bgOptsCsv: String = "", batterySync: Boolean = true, battery3Csv: String = "", batteryKeep: Boolean = true, seq: Long = 0L, conn3Csv: String = ""): FilterConfig =
             FilterConfig(
                 enabled = enabled,
                 whitelist = whitelistCsv.split(',', ';', ' ')
                     .mapNotNull { MacUtil.normalize(it) }.toSet(),
-                bypassUntilMs = bypassUntilMs.coerceAtLeast(0L),
+                bypassUntilMs = clampBypass(bypassUntilMs),
                 debug = debug,
                 bgMap = parseBgMap(bgMapCsv),
                 bgOpts = BgOpt.parseMap(bgOptsCsv),
-                fontColor = fontColor.coerceIn(0, 2),
-                battery = parseBatteryMap(batteryCsv),
                 batterySync = batterySync,
                 battery3 = parseBattery3Map(battery3Csv),
                 batteryKeep = batteryKeep,
+                seq = seq.coerceAtLeast(0L),
+                conn3 = parseConn3Map(conn3Csv),
             )
 
         fun load(file: File): FilterConfig = try {
@@ -292,22 +409,22 @@ data class FilterConfig(
             FilterConfig()
         }
 
-        fun render(enabled: Boolean, whitelist: Set<String>, bypassUntilMs: Long, debug: Boolean, bgMap: Map<String, Long> = emptyMap(), bgOpts: Map<String, BgOpt> = emptyMap(), fontColor: Int = 0, battery: Map<String, Int> = emptyMap(), batterySync: Boolean = true, battery3: Map<String, String> = emptyMap(), batteryKeep: Boolean = true): String {
+        fun render(enabled: Boolean, whitelist: Set<String>, bypassUntilMs: Long, debug: Boolean, bgMap: Map<String, Long> = emptyMap(), bgOpts: Map<String, BgOpt> = emptyMap(), batterySync: Boolean = true, battery3: Map<String, String> = emptyMap(), batteryKeep: Boolean = true, seq: Long = 0L, conn3: Map<String, String> = emptyMap()): String {
             val sb = StringBuilder()
             sb.append("# miconnectfilter conf v1\n")
             sb.append("enabled=").append(if (enabled) "1" else "0").append('\n')
             sb.append("whitelist=").append(
                 whitelist.mapNotNull { MacUtil.normalize(it) }.sorted().joinToString(",")
             ).append('\n')
-            sb.append("bypass_until=").append(bypassUntilMs.coerceAtLeast(0L)).append('\n')
+            sb.append("bypass_until=").append(clampBypass(bypassUntilMs)).append('\n')
             sb.append("debug=").append(if (debug) "1" else "0").append('\n')
             sb.append("bg_map=").append(renderBgMap(bgMap)).append('\n')
             sb.append("bg_opts=").append(BgOpt.renderMap(bgOpts)).append('\n')
-            sb.append("font_color=").append(fontColor.coerceIn(0, 2)).append('\n')
-            sb.append("battery=").append(renderBatteryMap(battery)).append('\n')
             sb.append("battery_sync=").append(if (batterySync) "1" else "0").append('\n')
             sb.append("battery3=").append(renderBattery3Map(battery3)).append('\n')
             sb.append("battery_keep=").append(if (batteryKeep) "1" else "0").append('\n')
+            sb.append("seq=").append(seq.coerceAtLeast(0L)).append('\n')
+            sb.append("conn3=").append(renderConn3Map(conn3)).append('\n')
             return sb.toString()
         }
     }
@@ -332,7 +449,8 @@ object ConfigBus {
 
 object MacUtil {
     private val HEX12 = Regex("^[0-9A-F]{12}$")
-    private val MAC_IN_TEXT = Regex("(?i)([0-9A-F]{2}[:-]){5}[0-9A-F]{2}")
+    // 前后不许紧挨十六进制字符或分隔符：长串时间戳/ID 里截出假 MAC 的路堵死
+    private val MAC_IN_TEXT = Regex("(?i)(?<![0-9A-F:-])([0-9A-F]{2}[:-]){5}[0-9A-F]{2}(?![0-9A-F:-])")
 
     /** 背景图分配表的 key：MAC 去分隔符大写（AABBCC112233）；非法返回 null。 */
     fun keyOf(raw: String?): String? = normalize(raw)?.replace(":", "")
@@ -361,6 +479,19 @@ object MacUtil {
         if (text.isNullOrEmpty()) return emptyList()
         val out = LinkedHashSet<String>()
         for (m in MAC_IN_TEXT.findAll(text)) normalize(m.value)?.let { out.add(it) }
+        return out.toList()
+    }
+
+    // 粘连写法候选：MAC 前后紧挨十六进制字符时严格正则提不到（如
+    // "dev00:BB:43:1C:F9:ECFF"）。候选本身不可信（长 ID/时间戳也能截出），
+    // 只有与白名单/配对表对上才采信，见 Probe.macCandidates 的使用处。
+    private val MAC_CANDIDATE = Regex("(?i)([0-9A-F]{2}[:-]){5}[0-9A-F]{2}")
+
+    /** 文本里全部 MAC 形候选（含粘连写法，未校验真伪）。 */
+    fun extractMacCandidates(text: String?): List<String> {
+        if (text.isNullOrEmpty()) return emptyList()
+        val out = LinkedHashSet<String>()
+        for (m in MAC_CANDIDATE.findAll(text)) normalize(m.value)?.let { out.add(it) }
         return out.toList()
     }
 }
@@ -410,6 +541,14 @@ data class Probe(
     val popupContext: Boolean = false,
     /** 强发现信号：扫描/发现路径且设备明确未配对（BOND_NONE） */
     val strongDiscovery: Boolean = false,
+    /** 粘连写法提取的 MAC 候选（未校验）：只在与白名单/配对表对上时采信。 */
+    val macCandidates: List<String> = emptyList(),
+    /**
+     * 同一事件里提取到的全部地址（headset_addresses 数组、厂商数据里嵌的
+     * 经典地址等）。弹窗 DEVICE 可能是 BLE 广播地址（未配对、不在白名单），
+     * 但同 Intent 的地址表里带着经典地址——任一地址在白名单即自家耳机。
+     */
+    val allMacs: List<String> = emptyList(),
 )
 
 object FilterCore {
@@ -445,6 +584,11 @@ object FilterCore {
         if (!cfg.enabled) return Decision.PASS to "disabled"
         if (cfg.isBypassActive(nowMs)) return Decision.ALLOW to "bypass-active"
         val mac = MacUtil.normalize(probe.mac)
+        // 地址表任一命中白名单即放行：弹窗报 BLE 广播地址时经典地址在
+        // headset_addresses 里，只认 DEVICE 地址会把自家耳机当陌生耳机拦
+        if (probe.allMacs.any { MacUtil.normalize(it)?.let { a -> cfg.whitelist.contains(a) } == true }) {
+            return Decision.ALLOW to "whitelisted-address-list"
+        }
         if (probe.bonded == true) {
             val xiaomiish = probe.xiaomiEarbud || isXiaomiEarbudName(probe.deviceName)
             // 严格执行写死（用户 11:46 拍板，无开关）：弹窗场景 + 已配对 + 不在白名单 → 拦
@@ -456,6 +600,14 @@ object FilterCore {
             return Decision.ALLOW to "bonded"
         }
         if (mac != null && cfg.whitelist.contains(mac)) return Decision.ALLOW to "whitelisted"
+        // MAC 只以粘连写法出现、严格提取不到时，候选与白名单对上即放行：
+        // 自家耳机绝不能因为文本粘连被当成无 MAC 强信号拦掉
+        if (mac == null && probe.macCandidates.any {
+                MacUtil.normalize(it)?.let { c -> cfg.whitelist.contains(c) } == true
+            }
+        ) {
+            return Decision.ALLOW to "whitelisted-candidate"
+        }
         if (!probe.popupContext) return Decision.PASS to "not-popup"
         if (!probe.xiaomiEarbud && !isXiaomiEarbudName(probe.deviceName)) {
             return Decision.PASS to "not-xiaomi-earbud"
@@ -470,14 +622,48 @@ object FilterCore {
         return if (probe.strongDiscovery) Decision.BLOCK to "strong-discovery-no-mac"
         else Decision.PASS to "unknown-pass"
     }
+
+    /**
+     * 源头层判定（广播分发 / 扫描回调 / fastconnect 触发方法）。
+     *
+     * 源头拦错的代价是自家耳机弹窗永不触发（且没有 startActivity 记录可查），
+     * 所以这里只拦「能确认」的陌生小米耳机：MAC 已知、不在白名单、明确未配对。
+     * 无 MAC、配对状态不明、已配对（哪怕不在白名单）一律放行——已配对非白名单
+     * 的严格拦截交给 startActivity/窗口等弹窗层，那里拦的是弹窗本身、不伤连接流程；
+     * 陌生耳机也还有 startActivity 层兜底。
+     */
+    fun decideSourceWithReason(cfg: FilterConfig, probe: Probe, nowMs: Long): Pair<Decision, String> {
+        if (!cfg.enabled) return Decision.PASS to "disabled"
+        if (cfg.isBypassActive(nowMs)) return Decision.ALLOW to "bypass-active"
+        val mac = MacUtil.normalize(probe.mac)
+        if (probe.allMacs.any { MacUtil.normalize(it)?.let { a -> cfg.whitelist.contains(a) } == true }) {
+            return Decision.ALLOW to "whitelisted-address-list"
+        }
+        if (mac != null && cfg.whitelist.contains(mac)) return Decision.ALLOW to "whitelisted"
+        if (mac == null && probe.macCandidates.any {
+                MacUtil.normalize(it)?.let { c -> cfg.whitelist.contains(c) } == true
+            }
+        ) {
+            return Decision.ALLOW to "whitelisted-candidate"
+        }
+        if (probe.bonded == true) return Decision.ALLOW to "bonded-source"
+        if (!probe.popupContext) return Decision.PASS to "not-popup"
+        if (!probe.xiaomiEarbud && !isXiaomiEarbudName(probe.deviceName)) {
+            return Decision.PASS to "not-xiaomi-earbud"
+        }
+        if (mac == null) return Decision.PASS to "source-no-mac"
+        if (probe.bonded != false) return Decision.PASS to "source-bonded-unknown"
+        return Decision.BLOCK to "unbonded-xiaomi-popup"
+    }
 }
 
 /**
- * 目标包（LSPosed 推荐作用域与 hook 生效范围一致）：
- *  - com.milink.service：澎湃 OS 3 的「设备互联」主体（17.x），OS3 起
- *    HyperConnect 的设备发现/弹窗可能由它拉起；判定逻辑完全相同——
- *    只按耳机设备信息逐条判定，它的互传/妙享桌面等流程不带耳机信息、
- *    已配对设备永远放行，不受影响。这不是禁用 MiLink。
+ * 目标包（LSPosed 推荐作用域与 hook 生效范围一致，共 4 个）：
+ *  - com.xiaomi.bluetooth：实证弹窗宿主 + 电量捕获/通知卡补值，六层过滤全留；
+ *  - com.milink.service：设备互联，融合中心电量显示侧 + 便宜兜底过滤层；
+ *  - com.xiaomi.mi_connect_service：便宜兜底过滤层；
+ *  - com.android.bluetooth：蓝牙栈，只留 startActivity 兜底。
+ * 判定只按耳机设备信息逐条走，不禁用 MiLink、不碰互传等流程。
  */
 object Targets {
     val PACKAGES: Set<String> = setOf(
@@ -505,11 +691,566 @@ object Targets {
         "com.android.bluetooth" to "蓝牙栈",
         "com.xiaomi.mi_connect_service" to "小米互联服务",
     )
+
+    /** 小米耳机 app（v2.8）：只做断联电量显示，过滤层绝不进这个进程。
+     *  用户在 LSPosed 取消勾选时模块代码根本不注入，模块侧也不主动
+     *  对它发广播/重启（靠心跳新鲜度判定，见 ConfSync.earphoneEnabled）。 */
+    const val EARPHONE = "com.mi.earphone"
+
+    /** 设置（v2.9）：只做蓝牙设备详情页断联电量，过滤层绝不进这个进程，
+     *  也不写蓝牙框架（用户明确否决）。取消勾选时完全不启用、不留残留，
+     *  与耳机 app 同标准（判定见 ConfSync.optionalEnabled）。 */
+    const val SETTINGS = "com.android.settings"
 }
 
-/** 需要 hook 的应用全集：过滤目标 4 个 + 显示标明要用的「设置」与「小米耳机」。
- *  重启作用域、已装统计、LSPosed 推荐作用域都按这份名单；过滤层仍只进 Targets。 */
+/** 需要 hook 的应用全集（过滤目标 4 个 + 小米耳机 + 设置）：重启作用域、
+ *  已装统计、LSPosed 推荐作用域都按这份名单。过滤判定/过滤层仍只认
+ *  Targets 四个；耳机/设置是可选作用域，未勾选时不广播、不重启。 */
 object HookApps {
-    val PACKAGES: Set<String> = Targets.PACKAGES
-    val LABELS: Map<String, String> = Targets.LABELS
+    val PACKAGES: Set<String> = Targets.PACKAGES + Targets.EARPHONE + Targets.SETTINGS
+    val LABELS: Map<String, String> = Targets.LABELS +
+        (Targets.EARPHONE to "小米耳机") + (Targets.SETTINGS to "设置")
+    /** 可选作用域：勾选才启用对应显示功能，未勾选完全不动作。 */
+    val OPTIONAL: List<String> = listOf(Targets.EARPHONE, Targets.SETTINGS)
+}
+
+/**
+ * 可选作用域状态分类（纯逻辑，可 JVM 测）：勾选判定优先读 LSPosed
+ * modules_config.db 的 scope 表（root 直读，见 ConfSync.refreshScopeFromDb），
+ * 读不到时回退心跳新鲜度。checked=null 表示两条路都拿不到结论。
+ */
+object ScopeClassify {
+    /** 界面/诊断用状态文案：区分未勾选/已勾选未运行/运行中未注入/已注入。 */
+    fun label(checked: Boolean?, running: Boolean, heartbeatFresh: Boolean): String = when {
+        checked == false -> "未勾选"
+        heartbeatFresh -> "已注入"
+        checked == true && running -> "运行中未注入"
+        checked == true -> "已勾选未运行"
+        running -> "运行中（勾选未知）"
+        else -> "未运行（勾选未知）"
+    }
+
+    /** 是否启用：db 说勾选了就算启用（心跳迟到不误判未启用，v2.8 教训）；
+     *  db 说没勾选就不启用；db 读不到回退心跳。 */
+    fun enabled(checked: Boolean?, heartbeatFresh: Boolean): Boolean =
+        checked ?: heartbeatFresh
+
+    /** 重启名单：按 LSPosed 实际勾选（checked=作用域库已勾选包集合），
+     *  只重启勾了的作用域应用；checked=null 表示库读不到，回退全部重启。 */
+    fun restartList(checked: Set<String>?, all: Set<String>): List<String> =
+        checked?.let { all.intersect(it).sorted() } ?: all.sorted()
+}
+
+/**
+ * root 侧读 LSPosed 作用域库的输出解析（纯逻辑，可 JVM 测）。
+ * v2.9/v2.10 旧法是 root cp db 到应用 cache 再只读打开，真机读不到
+ * （诊断 source=heartbeat）：root 建的文件 SELinux 标签不是 app_data_file，
+ * 应用进程读不了；且 WAL 模式库只读打开需要写 -shm，同样会失败。
+ * v2.11 改 root 侧直接查：有 sqlite3 就 root 查询回包名行，没有就
+ * base64 回传 db(+wal) 由应用自己落盘（标签正确）后读写打开查询。
+ * 脚本输出带 MCF_ 前缀标记行，这里解析成结论或待解码数据，并给出
+ * 可进诊断的失败原因（库不存在/查询失败/无标记），不再只有一个 null。
+ */
+object ScopeDbParse {
+    data class Result(
+        val checked: Set<String>?,
+        val db64: String?,
+        val wal64: String?,
+        val reason: String,
+        val path: String? = null,
+    )
+
+    fun parse(out: String): Result {
+        var mode: String? = null
+        var path: String? = null
+        var db64: String? = null
+        var wal64: String? = null
+        val pkgs = LinkedHashSet<String>()
+        val errs = mutableListOf<String>()
+        for (raw in out.lineSequence()) {
+            val line = raw.trim()
+            when {
+                line.startsWith("MCF_MODE=") -> mode = line.removePrefix("MCF_MODE=")
+                line.startsWith("MCF_PATH=") -> path = line.removePrefix("MCF_PATH=")
+                line.startsWith("MCF_PKG=") ->
+                    line.removePrefix("MCF_PKG=").takeIf { it.isNotBlank() }?.let { pkgs.add(it) }
+                line.startsWith("MCF_DB64=") -> db64 = line.removePrefix("MCF_DB64=")
+                line.startsWith("MCF_WAL64=") -> wal64 = line.removePrefix("MCF_WAL64=")
+                line.startsWith("MCF_ERR=") -> errs.add(line.removePrefix("MCF_ERR="))
+            }
+        }
+        val errText = errs.joinToString(" | ").take(200)
+        return when (mode) {
+            "sqlite" -> Result(pkgs, null, null, "ok-sqlite path=$path checked=${pkgs.size}", path)
+            "base64" -> if (!db64.isNullOrBlank()) {
+                Result(null, db64, wal64, "ok-base64 path=$path" +
+                    if (errText.isEmpty()) "" else " sqlite-err=$errText", path)
+            } else {
+                Result(null, null, null, "base64-empty path=$path err=$errText")
+            }
+            "nopath" -> Result(null, null, null, "db-not-found err=$errText")
+            else -> Result(null, null, null,
+                "no-marker out=${out.replace('\n', ' ').take(160)}")
+        }
+    }
+}
+
+/**
+ * 作用域库查询自适应 schema（v2.14，纯逻辑可 JVM 测）。真机实锤：
+ * 用户 LSPosed 2.x 的 modules 表没有 enabled 列，写死
+ * `AND modules.enabled = 1` 的查询直接 SQLiteException，勾选永远读不到。
+ * 先 PRAGMA table_info 探列再拼查询：有 enabled 列才加条件，没有就只按
+ * module_pkg_name 查；包名列/连接键列名差异同样探查后拼，探不到返回
+ * null 走回退，dbReason 带实际表结构。sqlite3 直查与 base64 落盘两条路
+ * 共用同一查询构造（包名内嵌转义，两路同一条 SQL）。
+ */
+object ScopeDbQuery {
+    data class Built(val sql: String, val enabledCol: String?)
+
+    data class Probe(
+        val path: String?,
+        val hasSqlite: Boolean,
+        val modulesCols: List<String>,
+        val scopeCols: List<String>,
+        val err: String,
+        val noPath: Boolean,
+    )
+
+    private fun pick(cols: List<String>, candidates: List<String>): String? {
+        val byLower = cols.associateBy { it.lowercase() }
+        return candidates.firstNotNullOfOrNull { byLower[it] }
+    }
+
+    fun build(modulePkg: String, modulesCols: List<String>, scopeCols: List<String>): Built? {
+        val pkgCandidates = listOf(
+            "module_pkg_name", "module_package_name", "module_package",
+            "package_name", "pkg_name",
+        )
+        val appPkgCol = pick(scopeCols, listOf(
+            "app_pkg_name", "app_package_name", "app_package",
+            "package_name", "pkg_name",
+        )) ?: return null
+        val enabledCol = pick(modulesCols, listOf("enabled", "enable", "is_enabled"))
+        val pkgLit = modulePkg.replace("'", "''")
+        // v2.16 真机实锤 schema：modules=[module_pkg_name,apk_path]
+        // scope=[module_pkg_name,app_pkg_name,user_id]，scope 自带模块包名、
+        // 无 mid 连接键，不 JOIN 直接查；modules 有 enabled 列时按包名
+        // JOIN 过滤启用状态。
+        val scopeModulePkgCol = pick(scopeCols, pkgCandidates)
+            ?.takeIf { it != appPkgCol }
+        if (scopeModulePkgCol != null) {
+            val modulesPkgCol = pick(modulesCols, pkgCandidates)
+            val sql = if (enabledCol != null && modulesPkgCol != null) {
+                "SELECT scope.\"$appPkgCol\" FROM scope INNER JOIN modules " +
+                    "ON scope.\"$scopeModulePkgCol\" = modules.\"$modulesPkgCol\" " +
+                    "WHERE scope.\"$scopeModulePkgCol\" = '$pkgLit' " +
+                    "AND modules.\"$enabledCol\" = 1"
+            } else {
+                "SELECT \"$appPkgCol\" FROM scope " +
+                    "WHERE \"$scopeModulePkgCol\" = '$pkgLit'"
+            }
+            return Built(sql, if (enabledCol != null && modulesPkgCol != null) enabledCol else null)
+        }
+        val modulePkgCol = pick(modulesCols, pkgCandidates) ?: return null
+        val modulesKey = pick(modulesCols, listOf("mid", "id", "_id")) ?: return null
+        val scopeKey = pick(scopeCols, listOf("mid", "module_id", "module_mid")) ?: return null
+        val sql = "SELECT scope.\"$appPkgCol\" FROM scope INNER JOIN modules " +
+            "ON scope.\"$scopeKey\" = modules.\"$modulesKey\" " +
+            "WHERE modules.\"$modulePkgCol\" = '$pkgLit'" +
+            if (enabledCol != null) " AND modules.\"$enabledCol\" = 1" else ""
+        return Built(sql, enabledCol)
+    }
+
+    /** 实际表结构摘要，进 dbReason 方便真机对照。 */
+    fun describe(modulesCols: List<String>, scopeCols: List<String>): String =
+        "modules=[${modulesCols.joinToString(",")}] scope=[${scopeCols.joinToString(",")}]"
+
+    /** 解析探查脚本输出：MCF_PATH/MCF_HAS_SQLITE/MCF_MCOL/MCF_SCOL/MCF_ERR。 */
+    fun parseProbe(out: String): Probe {
+        var path: String? = null
+        var hasSqlite = false
+        var noPath = false
+        val mcols = mutableListOf<String>()
+        val scols = mutableListOf<String>()
+        val errs = mutableListOf<String>()
+        for (raw in out.lineSequence()) {
+            val line = raw.trim()
+            when {
+                line.startsWith("MCF_PATH=") -> path = line.removePrefix("MCF_PATH=")
+                line == "MCF_HAS_SQLITE=1" -> hasSqlite = true
+                line == "MCF_MODE=nopath" -> noPath = true
+                line.startsWith("MCF_MCOL=") ->
+                    line.removePrefix("MCF_MCOL=").takeIf { it.isNotBlank() }?.let { mcols.add(it) }
+                line.startsWith("MCF_SCOL=") ->
+                    line.removePrefix("MCF_SCOL=").takeIf { it.isNotBlank() }?.let { scols.add(it) }
+                line.startsWith("MCF_ERR=") -> errs.add(line.removePrefix("MCF_ERR="))
+            }
+        }
+        return Probe(path, hasSqlite, mcols, scols, errs.joinToString(" | ").take(200), noPath)
+    }
+}
+
+/**
+ * 「全断联时保留电量」开关门控（纯逻辑，可 JVM 测）。四处显示共用同一
+ * 语义：keep 关=全断联各处恢复原样、部分连接缺位照补；keep 开=全断联
+ * 各处保留。融合/耳机/设置走 FusionBatteryFill（三槽全无效才看 keep），
+ * 通知卡走这里：缓存清除拦截与通知取消拦截都必须 sync&&keep 才否决，
+ * 缺位补值只看 sync。v2.11 审计四处一致，抽纯函数钉死防再漂移。
+ */
+object BatteryKeepGate {
+    fun vetoCacheClear(batterySync: Boolean, batteryKeep: Boolean): Boolean =
+        batterySync && batteryKeep
+
+    fun vetoNotifyCancel(batterySync: Boolean, batteryKeep: Boolean): Boolean =
+        batterySync && batteryKeep
+
+    fun fillPartialCard(batterySync: Boolean): Boolean = batterySync
+}
+
+/**
+ * 设置蓝牙设备详情页断联电量（v2.15，纯逻辑可 JVM 测）。
+ * 反编译 com.android.settings v17 定案：详情页电量区由
+ * bluetooth.tws.MiuiHeadsetBattery 渲染，字段 mLeftBattery/
+ * mRightBattery/mBoxBattery（255=无效，bit7=充电，低 7 位百分比），
+ * updateUi() post 10ms 后把无效槽 TextView（leftBattery/rightBattery/
+ * boxBattery）写「-」、真实槽写「N%」；initBatteryDefault 与
+ * onDeviceDisconnectted 直接全写「-」。列表摘要不显示断联电量
+ * （v2.15 用户纠正，只显示在详情页）。
+ * 这里只算三槽要补的文本：判定与融合中心一致（FusionBatteryFill
+ * 逐槽补、权威连接态 conn3、部分连接缺位照补、全断联 keep 门控），
+ * 补的槽文本「N%断」，真实槽返回 null 不碰。
+ * six 为 [盒,左,右,盒充,左充,右充]。
+ */
+/**
+ * 视图树先序遍历（v2.21，纯逻辑可 JVM 测）。
+ * v2.20 真机实锤：普查只数了 3 个窗口根、候选清单异常
+ * ——遍历在根节点就抛异常中断。真凶是文本控件方法缓存用了
+ * ConcurrentHashMap.getOrPut 存 null（ConcurrentHashMap 不许 null
+ * 值，put 抛 NPE），collectTextRefs/census 共用 textRefOf，
+ * 第一个非 TextView 根节点就炸，整棵树没下到内容层。
+ * 这里抽通用遍历：迭代栈逐层下钻、children 抛异常只跳过该
+ * 节点子树、节点数上限防环，census 与补值扫描共用同一实现。
+ */
+object ViewTreeWalk {
+    /** 返回先序 (节点, 父节点) 列表，根的父为 null。 */
+    fun <T> preorder(
+        root: T,
+        maxNodes: Int = 5000,
+        children: (T) -> List<T>,
+    ): List<Pair<T, T?>> {
+        val out = ArrayList<Pair<T, T?>>()
+        val stack = ArrayDeque<Pair<T, T?>>()
+        stack.addLast(root to null)
+        while (stack.isNotEmpty() && out.size < maxNodes) {
+            val (node, parent) = stack.removeLast()
+            out.add(node to parent)
+            val kids = try { children(node) } catch (_: Throwable) { emptyList() }
+            for (i in kids.indices.reversed()) {
+                stack.addLast(kids[i] to node)
+            }
+        }
+        return out
+    }
+}
+
+object SettingsBattery {
+    /**
+     * 连接态裁决（v2.11 真机纠正）：CachedBluetoothDevice.isConnected()
+     * 不可信——耳机全断联时它仍报 true。以框架判定为准；框架拿不到时
+     * Cached 的 false 可采信，Cached 的 true 不采信、按未知处理。
+     */
+    fun resolveConnected(framework: Boolean?, cached: Boolean?): Boolean? =
+        framework ?: if (cached == false) false else null
+
+    /**
+     * 详情页原始字段 + 当前渲染文本 → 六元表。文本是渲染事实：
+     * 「-」/空/已补的「N%断」一律无效槽（initBatteryDefault 时字段
+     * 还是初始 0、onDeviceDisconnectted 时字段可能是旧真实值，
+     * 只看字段会误判真实）；文本「N%」才认字段值（255 仍无效）。
+     */
+    /** 详情页文本「N%」→ 原始读数（视图树扫描路径无字段时用）；
+     *  「-」/「N%断」/其他一律 null（无效槽）。 */
+    fun rawFromText(text: String?): Int? {
+        val m = Regex("^(\\d+)%$").matchEntire(text?.trim().orEmpty()) ?: return null
+        val v = m.groupValues[1].toIntOrNull() ?: return null
+        return if (v in 0..100) v else null
+    }
+
+    /**
+     * 详情页电量控件文本定位（v2.19，真机 no-views 后改实证定位）：
+     * 布局 headsetlayout.xml 实证每列同父容器内有数值 TextView
+     * （「-」/「N%」）与标签 TextView（左/右/充电盒）；真机按
+     * leftBattery 等 id 找不到控件（运行时资源 id 与离机包对不上），
+     * 改按标签文本+同父数值控件配对。texts 为视图树先序全部
+     * TextView 文本，parents 为各自父容器标识（-1 无父）。
+     * 返回 [左,右,盒] 数值控件下标，找不到为 null。
+     */
+    fun locateByLabels(texts: List<String>, parents: List<Int>): List<Int?> {
+        val labelSets = listOf(setOf("左", "左耳"), setOf("右", "右耳"), setOf("充电盒"))
+        fun valueLike(t: String): Boolean {
+            val x = t.trim()
+            return x == "-" || x.matches(Regex("\\d{1,3}%")) ||
+                x.matches(Regex("\\d{1,3}%断"))
+        }
+        val used = HashSet<Int>()
+        return labelSets.map { labels ->
+            var found: Int? = null
+            for (li in texts.indices) {
+                if (texts[li].trim() !in labels) continue
+                // 同父容器内的数值控件优先（布局实证结构）
+                val sibling = texts.indices
+                    .filter { it != li && it !in used && parents[it] >= 0 &&
+                        parents[it] == parents[li] && valueLike(texts[it]) }
+                    .minByOrNull { kotlin.math.abs(it - li) }
+                // 兜底：树序相邻 3 个以内的数值控件
+                val near = if (sibling == null) texts.indices
+                    .filter { it != li && it !in used && valueLike(texts[it]) &&
+                        kotlin.math.abs(it - li) <= 3 }
+                    .minByOrNull { kotlin.math.abs(it - li) } else null
+                found = sibling ?: near
+                if (found != null) break
+            }
+            found?.also { used.add(it) }
+        }
+    }
+
+    fun sixFromDetail(
+        leftRaw: Int?, rightRaw: Int?, boxRaw: Int?,
+        leftText: String?, rightText: String?, boxText: String?,
+    ): List<Int> {
+        fun slot(raw: Int?, text: String?): Pair<Int, Int> {
+            val t = text?.trim().orEmpty()
+            if (!t.matches(Regex("\\d+%"))) return -1 to 0
+            if (raw == null || raw == 255 || raw !in 0..255) return -1 to 0
+            val v = raw and 0x7F
+            if (v !in 0..100) return -1 to 0
+            return v to if (raw and 0x80 != 0) 1 else 0
+        }
+        val l = slot(leftRaw, leftText)
+        val r = slot(rightRaw, rightText)
+        val b = slot(boxRaw, boxText)
+        return listOf(b.first, l.first, r.first, b.second, l.second, r.second)
+    }
+
+    /**
+     * 返回 ([左,右,盒] 补值文本，真实槽为 null；无补值时整体 null, 原因码)。
+     */
+    fun detailTexts(
+        six: List<Int>,
+        keptLrb: Triple<Int, Int, Int>?,
+        whitelisted: Boolean,
+        batterySync: Boolean,
+        connected: Boolean?,
+        batteryKeep: Boolean,
+        seenMask: Int = 0b111,
+    ): Pair<List<String?>?, String> {
+        if (!batterySync) return null to "sync-off"
+        if (!whitelisted) return null to "not-whitelisted"
+        val kept = keptLrb ?: return null to "no-kept"
+        // 开关语义（v2.12 用户最终拍板）：battery_sync 是总开关；
+        // 全断联时 keep 开→四处都显示保住电量，keep 关→四处都不显示；
+        // 部分连接缺位补值只看 sync。
+        val filled = FusionBatteryFill.fill(
+            six, kept, whitelisted = true, batterySync = true,
+            connected = connected, batteryKeep = batteryKeep,
+            seenMask = seenMask,
+        ) ?: return null to "no-fill six=$six conn=$connected keep=$batteryKeep seen=$seenMask"
+        val v = filled.values // [盒,左,右,...]
+        val mask = filled.filledMask
+        fun text(slotIdx: Int, bit: Int): String? =
+            if (mask and bit != 0) "${v[slotIdx]}%断" else null
+        val texts = listOf(
+            text(1, FusionBatteryFill.SLOT_LEFT),
+            text(2, FusionBatteryFill.SLOT_RIGHT),
+            text(0, FusionBatteryFill.SLOT_BOX),
+        )
+        return texts to "filled mask=$mask v=$v"
+    }
+}
+
+/**
+ * 小米耳机 app 电量补值的纯逻辑（v2.8，可 JVM 测）。
+ * 反编译 com.mi.earphone 1.39.0 定案：详情页电量区 BatteryInfoContainer
+ * 观察 LiveDataBus 的 DeviceElectricInfo，infoList 按 index 0=左 1=右 2=盒，
+ * voltage 即百分比、isCharge 为充电标志；断联或 infoList 为空时整区隐藏。
+ * 这里只做两件纯事：把三槽读数排成 FusionBatteryFill 的六元表序
+ * [盒,左,右,盒充,左充,右充]（无效槽 -1），以及从设备全部地址
+ * （经典/BLE 都算，弹窗回归教训）里认出白名单那台。补不补、补哪槽
+ * 仍由 FusionBatteryFill 统一判定，与融合中心完全一致。
+ */
+object EarphoneBattery {
+    /** left/right/box 为原始读数（null 或越界 = 无效槽），充电标志同序。 */
+    fun six(
+        left: Int?, right: Int?, box: Int?,
+        leftCharging: Boolean, rightCharging: Boolean, boxCharging: Boolean,
+    ): List<Int> {
+        fun v(x: Int?): Int = x?.takeIf { it in 0..100 } ?: -1
+        fun c(valid: Boolean, charging: Boolean): Int = if (valid && charging) 1 else 0
+        val l = v(left); val r = v(right); val b = v(box)
+        return listOf(
+            b, l, r,
+            c(b >= 0, boxCharging), c(l >= 0, leftCharging), c(r >= 0, rightCharging),
+        )
+    }
+
+    /** 设备全部地址里任一命中白名单即认这台，返回白名单里的规范 MAC。 */
+    fun matchedMac(addresses: Collection<String?>, whitelist: Set<String>): String? {
+        for (a in addresses) {
+            val mac = MacUtil.normalize(a) ?: continue
+            if (mac in whitelist) return mac
+        }
+        return null
+    }
+}
+
+
+/**
+ * 电量回传广播的限速闸门（纯逻辑，可 JVM 测）。
+ *
+ * 背景（2026-12-12 实证）：配置接收愈合在多个目标进程里同时回传电量，
+ * 新旧值乒乓成广播风暴，AMS 以 RemoteServiceException 杀掉发送进程
+ * （「蓝牙出现异常/设备互联出现异常」弹窗）。愈合已收窄到只在抓电量的
+ * com.xiaomi.bluetooth 进程做；这道闸门是第二重保险：同一设备两次
+ * BATTERY_SYNC 广播至少间隔 minIntervalMs，窗口内的新值只留最新一份
+ * 排队，到期由调用方 drain 后补发——任何路径都刷不出风暴。
+ */
+class BatteryBcGate(private val minIntervalMs: Long) {
+    private class Slot {
+        var lastSentAt: Long = Long.MIN_VALUE / 2
+        var pendingCsv: String? = null
+        var pendingDisc: Boolean = false
+    }
+
+    private val slots = HashMap<String, Slot>()
+
+    /** 三值回传：返回要立即广播的 csv；null 表示已排队（只保留最新一份）。
+     *  有断开信号排队时不许插队先发：断开与三值必须同批到达设置页，
+     *  否则断开信号迟到、设置页按旧时序强制同步，信号语义就乱了。 */
+    @Synchronized
+    fun offerTriple(mac: String, csv: String, nowMs: Long): String? {
+        val s = slots.getOrPut(mac) { Slot() }
+        if (!s.pendingDisc && nowMs - s.lastSentAt >= minIntervalMs) {
+            s.lastSentAt = nowMs
+            s.pendingCsv = null
+            return csv
+        }
+        s.pendingCsv = csv
+        return null
+    }
+
+    /** 断开回传：true 立即广播；false 已排队。有三值排队时同样不许插队。 */
+    @Synchronized
+    fun offerDisc(mac: String, nowMs: Long): Boolean {
+        val s = slots.getOrPut(mac) { Slot() }
+        if (s.pendingCsv == null && nowMs - s.lastSentAt >= minIntervalMs) {
+            s.lastSentAt = nowMs
+            s.pendingDisc = false
+            return true
+        }
+        s.pendingDisc = true
+        return false
+    }
+
+    /** 取出所有到期排队项 (mac, csv 或 null, 是否断开)；取出即记为已发。 */
+    @Synchronized
+    fun drain(nowMs: Long): List<Triple<String, String?, Boolean>> {
+        val out = ArrayList<Triple<String, String?, Boolean>>()
+        for ((mac, s) in slots) {
+            if ((s.pendingCsv != null || s.pendingDisc) && nowMs - s.lastSentAt >= minIntervalMs) {
+                out.add(Triple(mac, s.pendingCsv, s.pendingDisc))
+                s.pendingCsv = null
+                s.pendingDisc = false
+                s.lastSentAt = nowMs
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun hasPending(): Boolean = slots.values.any { it.pendingCsv != null || it.pendingDisc }
+}
+
+
+/**
+ * 设备融合中心逐槽补值（纯逻辑，2026-12-12 v2.1）。
+ *
+ * 融合中心耳机卡片的电量六元表 [盒,左,右,盒充,左充,右充]，无效槽为 -1。
+ * v2.0 只在三槽全 -1（全断联）时整表补，单耳连接时缺位槽没人补、卡片
+ * 显示「-」（用户截图实证）。改逐槽补，与通知栏卡片缺位补值一致：
+ *  - 真实值槽（0..100）完全不碰，包括它的充电标志；
+ *  - 无效槽用保住的三值填，充电标志填 0（保住值的充电 bit 掩掉，不误报充电）；
+ *  - 部分连接时缺位槽本身就是该部位断开的证据，不要求整机断联；
+ *  - 三槽全无效时只有确认整机断开（connected=false）才补：状态未知或
+ *    已连接（刚连上 power 还没到）都不补，防误补误标；
+ *  - 「全断联保留」开关关时三槽全无效不补（与通知卡恢复原样一致），
+ *    部分连接缺位补值不受该开关影响。
+ * filledMask 记补了哪几槽：bit0=盒 bit1=左 bit2=右，视图层据此只给
+ * 补的槽缀「断」。没补任何槽返回 null（调用方原样返回系统结果）。
+ */
+object FusionBatteryFill {
+    const val SLOT_BOX = 1
+    const val SLOT_LEFT = 2
+    const val SLOT_RIGHT = 4
+
+    data class Result(val values: List<Int>, val filledMask: Int)
+
+    /**
+     * six：系统六元表（元素可为 null/越界，一律按无效槽处理）；
+     * keptLrb：保住的三值 (左,右,盒)，无记录为 null；
+     * connected：整机连接态 true/false/null(未知)，仅三槽全无效时才看。
+     */
+    fun fill(
+        six: List<Int?>,
+        keptLrb: Triple<Int, Int, Int>?,
+        whitelisted: Boolean,
+        batterySync: Boolean,
+        connected: Boolean?,
+        batteryKeep: Boolean = true,
+        seenMask: Int = 0b111,
+    ): Result? {
+        if (!batterySync || !whitelisted) return null
+        val kept = keptLrb ?: return null
+        // 槽序与六元表一致：0=盒 1=左 2=右
+        val cur = (0..2).map { six.getOrNull(it)?.takeIf { v -> v in 0..100 } }
+        if (cur.all { it != null }) return null
+        if (cur.all { it == null } && (connected != false || !batteryKeep)) return null
+        val keptBySlot = listOf(kept.third, kept.first, kept.second)
+        val out = IntArray(6)
+        var mask = 0
+        for (i in 0..2) {
+            val c = cur[i]
+            if (c != null) {
+                out[i] = c
+                out[i + 3] = six.getOrNull(i + 3) ?: 0
+            } else {
+                val k = keptBySlot[i] and 0x7F
+                // seen 门控（v2.22）：本轮会话从未出现过真实值的部位
+                // （关盖太快盒没连上）不补旧值，保持 -1 显示「-」
+                if (k in 0..100 && (seenMask and (1 shl i)) != 0) {
+                    out[i] = k
+                    out[i + 3] = 0
+                    mask = mask or (1 shl i)
+                } else {
+                    out[i] = -1
+                    out[i + 3] = 0
+                }
+            }
+        }
+        if (mask == 0) return null
+        return Result(out.toList(), mask)
+    }
+
+    /**
+     * 视图层标记用的有效 mask（v2.4）。
+     * 详情卡入口自己补值时 fillMask 就是答案；但首次渲染的数据已在
+     * getBluetoothDeviceBattery 出口补过，入口再补 mask=0，此时复用
+     * 5 秒内同设备刚补的 mask（sameTriple 确认是同一轮渲染的三值）。
+     * 标记只按 mask 定位槽位，不靠数值相等猜哪个槽是补的——三值同为
+     * 100 时数值匹配分不清真实槽与补值槽，正是 v2.3 漏标/误标的来源。
+     */
+    fun effectiveMask(fillMask: Int, subMask: Int, subAgeMs: Long, sameTriple: Boolean): Int {
+        if (fillMask != 0) return fillMask
+        if (sameTriple && subAgeMs in 0..5_000L) return subMask
+        return 0
+    }
 }

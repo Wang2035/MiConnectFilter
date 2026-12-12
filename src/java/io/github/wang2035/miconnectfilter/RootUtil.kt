@@ -8,24 +8,48 @@ import java.io.File
 /** UI 侧 root 操作（KernelSU 的 su 同样适用）：状态检测与配置同步。 */
 object RootUtil {
 
-    fun execSu(cmd: String): Pair<Int, String> {
-        return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-            val out = p.inputStream.bufferedReader().readText()
-            val err = p.errorStream.bufferedReader().readText()
-            val code = p.waitFor()
-            code to (out + err).trim()
-        } catch (t: Throwable) {
-            -1 to ""
-        }
-    }
+    fun execSu(cmd: String, timeoutSec: Long = 20, maxOutChars: Int = 2 * 1024 * 1024): Pair<Int, String> =
+        runProcess(listOf("su", "-c", cmd), timeoutSec, maxOutChars)
 
-    fun execPlain(vararg cmd: String): Pair<Int, String> {
+    fun execPlain(vararg cmd: String): Pair<Int, String> = runProcess(cmd.toList(), 10)
+
+    /**
+     * 跑外部命令并收全部输出。stderr 合并进 stdout（分开读会管道死锁：
+     * 命令往 stderr 写满管道时它堵在写、我们堵在等 stdout 结束，互相等死）；
+     * 输出在单独线程里读、调用线程 waitFor 带超时，su 通道卡住时超时强杀，
+     * 不让调用线程（配置同步/状态检测/诊断导出）永久挂起。超时返回 -1。
+     */
+    private fun runProcess(
+        cmd: List<String>,
+        timeoutSec: Long,
+        maxOutChars: Int = 2 * 1024 * 1024,
+    ): Pair<Int, String> {
         return try {
-            val p = Runtime.getRuntime().exec(cmd)
-            val out = p.inputStream.bufferedReader().readText()
-            val code = p.waitFor()
-            code to out.trim()
+            val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val sb = StringBuilder()
+            val reader = Thread {
+                try {
+                    p.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(8192)
+                        while (true) {
+                            val n = r.read(buf)
+                            if (n < 0) break
+                            synchronized(sb) {
+                                if (sb.length < maxOutChars) sb.append(buf, 0, n)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+            reader.isDaemon = true
+            reader.start()
+            val finished = p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                try { p.destroyForcibly() } catch (_: Throwable) {}
+            }
+            reader.join(2000)
+            val out = synchronized(sb) { sb.toString() }.trim()
+            if (finished) p.exitValue() to out else -1 to out
         } catch (t: Throwable) {
             -1 to ""
         }
@@ -61,17 +85,22 @@ object RootUtil {
     }
 
     /**
-     * 用 root 重启全部作用域应用进程：逐包 pidof + kill。
-     * 系统进程（蓝牙栈等）被 kill 后系统会自动拉起，普通应用下次被唤起时启动，
-     * 两者都会在新进程里重新被 LSPosed 注入。返回每包结果：
-     * killed / not-running / failed。
+     * 用 root 重启全部作用域应用进程：逐包杀掉主进程 + 全部子进程。
+     * 旧版 pidof <包名> 只匹配主进程名，设备互联的 :ui/:core 子进程杀不到，
+     * 融合中心界面进程一直跑旧注入代码（v2.0/v2.1 融合电量不显示的根因之一）。
+     * 现在按进程名前缀 pkg / pkg:* 全杀。系统进程被 kill 后系统自动拉起，
+     * 普通应用下次被唤起时启动，都会在新进程里重新被 LSPosed 注入。
+     * 返回每包结果：killed / not-running / failed。
      */
-    fun restartScopeApps(): List<Pair<String, String>> {
-        val pkgs = HookApps.PACKAGES.sorted()
+    fun restartScopeApps(
+        pkgs: List<String> = HookApps.PACKAGES.sorted(),
+    ): List<Pair<String, String>> {
         val script = StringBuilder()
         for (pkg in pkgs) {
-            script.append("pid=\$(pidof $pkg 2>/dev/null); ")
-            script.append("if [ -n \"\$pid\" ]; then kill \$pid 2>/dev/null && echo \"$pkg killed\" || echo \"$pkg failed\"; ")
+            script.append(
+                "pids=\$(ps -A -o PID,NAME 2>/dev/null | awk '\$2==\"$pkg\" || index(\$2,\"$pkg:\")==1 {print \$1}'); ",
+            )
+            script.append("if [ -n \"\$pids\" ]; then kill \$pids 2>/dev/null && echo \"$pkg killed\" || echo \"$pkg failed\"; ")
             script.append("else echo \"$pkg not-running\"; fi; ")
         }
         val (_, out) = execSu(script.toString())
@@ -103,9 +132,26 @@ object ConfSync {
     fun prefs(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    /** prefs 类型安全读（旧版本存错类型时 getX 抛 ClassCastException）。 */
+    fun safeBool(p: SharedPreferences, key: String, def: Boolean): Boolean = try {
+        p.getBoolean(key, def)
+    } catch (_: Throwable) { def }
+
+    fun safeLong(p: SharedPreferences, key: String, def: Long): Long = try {
+        p.getLong(key, def)
+    } catch (_: Throwable) { def }
+
+    fun safeString(p: SharedPreferences, key: String, def: String?): String? = try {
+        p.getString(key, def)
+    } catch (_: Throwable) { def }
+
     /** 白名单条目存为 "MAC|备注名" 集合。 */
     fun readWhitelist(p: SharedPreferences): List<Pair<String, String>> {
-        val set = p.getStringSet("whitelist", emptySet()) ?: emptySet()
+        val set = try {
+            p.getStringSet("whitelist", emptySet()) ?: emptySet()
+        } catch (_: Throwable) {
+            emptySet()
+        }
         val out = ArrayList<Pair<String, String>>()
         for (e in set) {
             val i = e.indexOf('|')
@@ -145,7 +191,7 @@ object ConfSync {
 
     /** 当前有效的临时放行截止时间；已过期自动归零。 */
     fun effectiveBypassUntil(p: SharedPreferences): Long {
-        val until = p.getLong("bypass_until", 0L)
+        val until = safeLong(p, "bypass_until", 0L)
         if (until == 0L) return 0L
         if (until <= System.currentTimeMillis()) {
             p.edit().putLong("bypass_until", 0L).apply()
@@ -154,20 +200,20 @@ object ConfSync {
         return until
     }
 
-    fun buildConf(ctx: Context): String {
+    fun buildConf(ctx: Context, seq: Long = currentSeq()): String {
         val p = prefs(ctx)
         return FilterConfig.render(
-            enabled = p.getBoolean("enabled", true),
+            enabled = safeBool(p, "enabled", true),
             whitelist = readWhitelist(p).map { it.first }.toSet(),
             bypassUntilMs = effectiveBypassUntil(p),
-            debug = p.getBoolean("debug", false),
+            debug = safeBool(p, "debug", false),
             bgMap = BgStore.versionMap(ctx),
             bgOpts = BgStore.optsMap(ctx),
-            fontColor = p.getInt("font_color", 0),
-            battery = BatteryStore.map(ctx),
-            batterySync = p.getBoolean("battery_sync", true),
+            batterySync = safeBool(p, "battery_sync", true),
             battery3 = BatteryStore.map3(ctx),
-            batteryKeep = p.getBoolean("battery_keep", true),
+            batteryKeep = safeBool(p, "battery_keep", true),
+            seq = seq,
+            conn3 = ConnStore.map(ctx),
         )
     }
 
@@ -175,19 +221,32 @@ object ConfSync {
     fun currentValues(ctx: Context): FilterConfig {
         val p = prefs(ctx)
         return FilterConfig(
-            enabled = p.getBoolean("enabled", true),
+            enabled = safeBool(p, "enabled", true),
             whitelist = readWhitelist(p).map { it.first }.toSet(),
             bypassUntilMs = effectiveBypassUntil(p),
-            debug = p.getBoolean("debug", false),
+            debug = safeBool(p, "debug", false),
             bgMap = BgStore.versionMap(ctx),
             bgOpts = BgStore.optsMap(ctx),
-            fontColor = p.getInt("font_color", 0),
-            battery = BatteryStore.map(ctx),
-            batterySync = p.getBoolean("battery_sync", true),
+            batterySync = safeBool(p, "battery_sync", true),
             battery3 = BatteryStore.map3(ctx),
-            batteryKeep = p.getBoolean("battery_keep", true),
+            batteryKeep = safeBool(p, "battery_keep", true),
+            seq = currentSeq(),
+            conn3 = ConnStore.map(ctx),
         )
     }
+
+    // 配置序号：每次真正同步递增，目标进程凭它丢弃迟到的旧配置（广播与
+    // am 两条通道到达顺序不定，旧版无序号、旧配置后到会覆盖新配置）
+    @Volatile private var seqCounter = 0L
+    private val seqLock = Any()
+
+    fun freshSeq(): Long = synchronized(seqLock) {
+        val next = maxOf(System.currentTimeMillis(), seqCounter + 1)
+        seqCounter = next
+        next
+    }
+
+    fun currentSeq(): Long = seqCounter
 
     /**
      * 广播通道：把当前配置发给每个目标包的 hook 进程（进程内内存接收，
@@ -196,24 +255,304 @@ object ConfSync {
      */
     @Volatile private var lastBcSig: String? = null
     @Volatile private var lastBcAt: Long = 0L
+    private val bcLock = Any()
 
-    fun sendConfigBroadcast(ctx: Context, force: Boolean = false) {
+    /**
+     * 可选作用域（小米耳机/设置）是否已勾选：优先 root 直读 LSPosed
+     * /data/adb/lspd/config/modules_config.db 的 scope 表（daemon 源码
+     * ConfigManager.getModuleScope 同款查询：scope JOIN modules 按
+     * module_pkg_name 查 app_pkg_name）。v2.8 只靠心跳判定，用户已勾选
+     * 并打开过耳机 app 仍报未启用（心跳只在详情页电量事件/安装后 2 秒
+     * 发，appContext 没就绪就丢、之后同原因节流），太迟钝。db 读不到
+     * （无 root/文件不存在/表结构变了）才回退心跳新鲜度，诊断注明来源。
+     * 结果缓存进 prefs（scope_checked_csv/source/at），后台刷新不阻塞调用方。
+     */
+    @Volatile private var scopeRefreshAt: Long = 0L
+    private val scopeLock = Any()
+
+    /** 后台刷新作用域勾选缓存（30 秒节流）；force 时立即刷。 */
+    fun refreshScopeFromDb(ctx: Context, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        synchronized(scopeLock) {
+            if (!force && now - scopeRefreshAt < 30_000L) return
+            scopeRefreshAt = now
+        }
+        val appCtx = ctx.applicationContext
+        Thread { refreshScopeFromDbSync(appCtx) }
+            .apply { isDaemon = true; name = "mcf-scope-db" }.start()
+    }
+
+    /** 同步刷新（诊断导出/重启名单用，调用方须在后台线程）。失败原因
+     *  始终落 prefs scope_db_reason，诊断 scope 行直接带出，不再只有一个
+     *  source=heartbeat 猜不到卡在哪（库不存在/无 sqlite3/查询失败）。 */
+    fun refreshScopeFromDbSync(ctx: Context) {
+        synchronized(scopeLock) { scopeRefreshAt = System.currentTimeMillis() }
+        try {
+            val (checked, reason) = readScopeFromDb(ctx.applicationContext)
+            val p = prefs(ctx)
+            val e = p.edit().putString("scope_db_reason", reason)
+            if (checked != null) {
+                e.putString("scope_checked_csv", checked.sorted().joinToString(","))
+                    .putString("scope_source", "db")
+                    .putLong("scope_checked_at", System.currentTimeMillis())
+            } else if (safeString(p, "scope_source", null) == null) {
+                e.putString("scope_source", "heartbeat")
+            }
+            e.apply()
+        } catch (t: Throwable) {
+            try {
+                prefs(ctx).edit()
+                    .putString("scope_db_reason", "refresh-exception:${t.javaClass.simpleName}:${t.message}")
+                    .apply()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun scopeDbReason(ctx: Context): String =
+        safeString(prefs(ctx), "scope_db_reason", null) ?: "never-tried"
+
+    /**
+     * root 侧读作用域库。旧法 root cp 到应用 cache 再只读打开真机读不到：
+     * root 建的文件 SELinux 标签非 app_data_file，应用进程读不了；WAL 库
+     * 只读打开还要写 -shm。新法：脚本先定位库（标准路径+find 兜底），
+     * 有 sqlite3 就 root 直接查询回包名；没有就 base64 回传 db(+wal)，
+     * 应用自己落盘（标签正确）后读写打开查询（wal 可恢复）。
+     * 返回 (已勾选集合或 null, 原因)；空集是有效结论「都没勾选」。
+     */
+    private fun readScopeFromDb(ctx: Context): Pair<Set<String>?, String> {
+        // 上次命中的库路径优先（缓存 scope_db_path），标准路径次之，
+        // find 全盘兜底只在都找不到时才跑（v2.12 提速）
+        val cachedPath = safeString(prefs(ctx), "scope_db_path", null)
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9_./-]+")) }
+        val locate = "DB=\"\"; " +
+            (if (cachedPath != null) "[ -f \"$cachedPath\" ] && DB=\"$cachedPath\"; " else "") +
+            "[ -z \"\$DB\" ] && for p in /data/adb/lspd/config/modules_config.db " +
+            "/data/adb/lspd/modules_config.db /data/misc/lspd/config/modules_config.db; do " +
+            "[ -f \"\$p\" ] && DB=\"\$p\" && break; done; " +
+            "[ -z \"\$DB\" ] && DB=\$(find /data/adb -maxdepth 4 -name modules_config.db 2>/dev/null | head -n 1); "
+        // 第一阶段探查（v2.14）：定位库 + PRAGMA 探列。用户 LSPosed 2.x
+        // 的 modules 表没有 enabled 列，写死查询恒 SQLiteException；先探
+        // 实际表结构再由 ScopeDbQuery 拼查询，两条路共用同一构造。
+        val probeScript = locate +
+            "if [ -z \"\$DB\" ]; then echo MCF_MODE=nopath; " +
+            "ls -la /data/adb/lspd/config 2>&1 | head -n 5 | sed 's/^/MCF_ERR=/'; exit 0; fi; " +
+            "echo MCF_PATH=\$DB; " +
+            "if command -v sqlite3 >/dev/null 2>&1; then echo MCF_HAS_SQLITE=1; " +
+            "sqlite3 -readonly \"\$DB\" \"PRAGMA table_info(modules);\" 2>/dev/null | " +
+            "cut -d'|' -f2 | sed 's/^/MCF_MCOL=/'; " +
+            "sqlite3 -readonly \"\$DB\" \"PRAGMA table_info(scope);\" 2>/dev/null | " +
+            "cut -d'|' -f2 | sed 's/^/MCF_SCOL=/'; " +
+            "else echo MCF_HAS_SQLITE=0; fi; true"
+        val (probeCode, probeOut) = RootUtil.execSu(probeScript, 15)
+        if (probeCode != 0 && !probeOut.contains("MCF_")) {
+            return null to "su-fail code=$probeCode out=${probeOut.replace('\n', ' ').take(160)}"
+        }
+        val probe = ScopeDbQuery.parseProbe(probeOut)
+        if (probe.noPath || probe.path.isNullOrBlank()) {
+            return null to "db-not-found err=${probe.err}"
+        }
+        val dbPath = probe.path
+        try {
+            prefs(ctx).edit().putString("scope_db_path", dbPath).apply()
+        } catch (_: Throwable) {}
+        val schemaDesc = ScopeDbQuery.describe(probe.modulesCols, probe.scopeCols)
+        // 第二阶段 A：有 sqlite3 且探列能拼出查询 → root 直查
+        var sqliteErr = ""
+        if (probe.hasSqlite) {
+            val built = ScopeDbQuery.build(
+                ConfigBus.MODULE_PACKAGE, probe.modulesCols, probe.scopeCols,
+            )
+            if (built != null) {
+                val qScript = "OUT=\$(sqlite3 -readonly \"$dbPath\" \"${built.sql};\" 2>&1); RC=\$?; " +
+                    "echo MCF_RC=\$RC; " +
+                    "if [ \$RC -eq 0 ]; then printf '%s\\n' \"\$OUT\" | sed '/^\$/d;s/^/MCF_PKG=/'; " +
+                    "else echo MCF_ERR=sqlite:\$OUT; fi; true"
+                val (_, qOut) = RootUtil.execSu(qScript, 15)
+                if (qOut.contains("MCF_RC=0")) {
+                    val pkgs = qOut.lineSequence().map { it.trim() }
+                        .filter { it.startsWith("MCF_PKG=") }
+                        .map { it.removePrefix("MCF_PKG=") }
+                        .filter { it.isNotBlank() }.toSet()
+                    return pkgs to "ok-sqlite path=$dbPath checked=${pkgs.size} " +
+                        "enabledCol=${built.enabledCol ?: "absent"} $schemaDesc"
+                }
+                sqliteErr = qOut.lineSequence().map { it.trim() }
+                    .firstOrNull { it.startsWith("MCF_ERR=") }
+                    ?.removePrefix("MCF_ERR=")?.take(160) ?: "sqlite-rc-fail"
+            } else {
+                sqliteErr = "schema-unknown $schemaDesc"
+            }
+        }
+        // 第二阶段 B：base64 回传 db(+wal)，应用落盘后本地探列+同一查询构造
+        val b64Script = "echo MCF_PATH=$dbPath; echo MCF_MODE=base64; " +
+            "echo MCF_DB64=\$(base64 \"$dbPath\" 2>/dev/null | tr -d '\\n'); " +
+            "[ -f \"$dbPath-wal\" ] && echo MCF_WAL64=\$(base64 \"$dbPath-wal\" 2>/dev/null | tr -d '\\n'); true"
+        val (code, out) = RootUtil.execSu(b64Script, 15, maxOutChars = 16 * 1024 * 1024)
+        if (code != 0 && !out.contains("MCF_MODE=")) {
+            return null to "su-fail code=$code out=${out.replace('\n', ' ').take(160)}"
+        }
+        val parsed = ScopeDbParse.parse(out)
+        val db64 = parsed.db64 ?: return null to parsed.reason +
+            if (sqliteErr.isEmpty()) "" else " sqlite-err=$sqliteErr"
+        // base64 回传：应用自己落盘，SELinux 标签正确；读写打开让 wal 恢复
+        return try {
+            // v2.12 真机实证：旧目录 cache/lspd_scope 被 root 先建占位
+            // （属主 root），应用写文件 EACCES。换新目录名由应用自建，
+            // 失败再依次退到 files 子目录、cache 根文件，自愈坏目录；
+            // root 只回传 base64 文本，不再往应用目录写任何文件。
+            val dbBytes = android.util.Base64.decode(db64, android.util.Base64.DEFAULT)
+            val walBytes = if (!parsed.wal64.isNullOrBlank()) {
+                android.util.Base64.decode(parsed.wal64, android.util.Base64.DEFAULT)
+            } else null
+            val candidates = listOf(
+                java.io.File(ctx.cacheDir, "lspd_scope2"),
+                java.io.File(ctx.filesDir, "lspd_scope"),
+                ctx.cacheDir,
+            )
+            var dbFile: java.io.File? = null
+            var lastErr: Throwable? = null
+            for (dir in candidates) {
+                try {
+                    if (!dir.exists()) dir.mkdirs()
+                    val f = java.io.File(dir, "modules_config_scope.db")
+                    java.io.File(dir, "modules_config_scope.db-shm").delete()
+                    f.writeBytes(dbBytes)
+                    val walFile = java.io.File(dir, "modules_config_scope.db-wal")
+                    if (walBytes != null) walFile.writeBytes(walBytes) else walFile.delete()
+                    dbFile = f
+                    break
+                } catch (t: Throwable) { lastErr = t }
+            }
+            val dbFileOk = dbFile ?: throw (lastErr ?: IllegalStateException("no writable dir"))
+            var db: android.database.sqlite.SQLiteDatabase? = null
+            try {
+                db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFileOk.absolutePath, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READWRITE,
+                )
+                // 本地探列（权威）+ 与 sqlite3 直查共用同一查询构造
+                fun tableCols(table: String): List<String> {
+                    val cols = mutableListOf<String>()
+                    db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                        val nameIdx = c.getColumnIndex("name")
+                        while (c.moveToNext()) {
+                            (if (nameIdx >= 0) c.getString(nameIdx) else c.getString(1))
+                                ?.let { cols.add(it) }
+                        }
+                    }
+                    return cols
+                }
+                val mcols = tableCols("modules")
+                val scols = tableCols("scope")
+                val built = ScopeDbQuery.build(ConfigBus.MODULE_PACKAGE, mcols, scols)
+                    ?: return null to "${parsed.reason} schema-unknown " +
+                        ScopeDbQuery.describe(mcols, scols) +
+                        if (sqliteErr.isEmpty()) "" else " sqlite-err=$sqliteErr"
+                val set = HashSet<String>()
+                db.rawQuery(built.sql, null)
+                    .use { c -> while (c.moveToNext()) c.getString(0)?.let { set.add(it) } }
+                set to "${parsed.reason} query-ok checked=${set.size} " +
+                    "enabledCol=${built.enabledCol ?: "absent"} " +
+                    ScopeDbQuery.describe(mcols, scols)
+            } finally {
+                try { db?.close() } catch (_: Throwable) {}
+            }
+        } catch (t: Throwable) {
+            null to "${parsed.reason} decode/query-fail:${t.javaClass.simpleName}:${t.message}"
+        }
+    }
+
+    /** db 已勾选包集合；null=库读不到（来源非 db 或无缓存）。 */
+    fun scopeCheckedSet(ctx: Context): Set<String>? {
+        refreshScopeFromDb(ctx)
+        val p = prefs(ctx)
+        if (safeString(p, "scope_source", null) != "db") return null
+        val csv = safeString(p, "scope_checked_csv", null) ?: return null
+        return csv.split(',').filter { it.isNotBlank() }.toSet()
+    }
+
+    /** db 判定：true 已勾选 / false 未勾选 / null 读不到（回退心跳）。 */
+    fun scopeChecked(ctx: Context, pkg: String): Boolean? =
+        scopeCheckedSet(ctx)?.let { pkg in it }
+
+    fun scopeCheckedAt(ctx: Context): Long =
+        safeLong(prefs(ctx), "scope_checked_at", 0L)
+
+    fun scopeSource(ctx: Context): String =
+        safeString(prefs(ctx), "scope_source", null) ?: "unknown"
+
+    /** 心跳是否新鲜（3 天内有诊断回传）：已注入的证据，辅助判定。 */
+    fun heartbeatFresh(ctx: Context, pkg: String): Boolean {
+        val key = when (pkg) {
+            Targets.EARPHONE -> "earphone_diag_at"
+            Targets.SETTINGS -> "settings_diag_at"
+            else -> return false
+        }
+        val at = safeLong(prefs(ctx), key, 0L)
+        return at > 0L && System.currentTimeMillis() - at < 3L * 24 * 3600 * 1000
+    }
+
+    /** 可选作用域是否启用：db 勾选为准，读不到回退心跳。未启用时模块侧
+     *  不对它发广播、不重启它、不留残留。拉取回复是例外：它主动来拉说明
+     *  已勾选且在运行，定向回给它（includeEarphone/includeSettings）。 */
+    fun optionalEnabled(ctx: Context, pkg: String): Boolean =
+        ScopeClassify.enabled(scopeChecked(ctx, pkg), heartbeatFresh(ctx, pkg))
+
+    fun earphoneEnabled(ctx: Context): Boolean = optionalEnabled(ctx, Targets.EARPHONE)
+
+    fun settingsEnabled(ctx: Context): Boolean = optionalEnabled(ctx, Targets.SETTINGS)
+
+    /** 进程是否在运行（root ps 查进程名前缀，含子进程）。 */
+    fun processRunning(pkg: String): Boolean {
+        val (_, out) = RootUtil.execSu(
+            "ps -A -o NAME 2>/dev/null | grep -E '^$pkg(:|\$)' | head -1",
+            10,
+        )
+        return out.isNotBlank()
+    }
+
+    /** 配置广播收件名单：过滤目标 4 个恒发；可选作用域仅启用时发。 */
+    fun configTargets(
+        ctx: Context,
+        includeEarphone: Boolean = false,
+        includeSettings: Boolean = false,
+    ): List<String> {
+        val out = Targets.PACKAGES.toMutableList()
+        if (includeEarphone || earphoneEnabled(ctx)) out.add(Targets.EARPHONE)
+        if (includeSettings || settingsEnabled(ctx)) out.add(Targets.SETTINGS)
+        return out
+    }
+
+    fun sendConfigBroadcast(
+        ctx: Context, force: Boolean = false, seq: Long = freshSeq(),
+        includeEarphone: Boolean = false, includeSettings: Boolean = false,
+    ) {
         try {
             val v = currentValues(ctx)
             val wlCsv = v.whitelist.sorted().joinToString(",")
             val bgCsv = FilterConfig.renderBgMap(v.bgMap)
             val bgOptsCsv = BgOpt.renderMap(v.bgOpts)
-            val batteryCsv = FilterConfig.renderBatteryMap(v.battery)
             val battery3Csv = FilterConfig.renderBattery3Map(v.battery3)
+            val conn3Csv = FilterConfig.renderConn3Map(v.conn3)
             // 去重：内容一字未变且 10 秒内刚广播过就跳过。每次 sync 都十二连发，
             // 各目标进程被反复唤醒处理同一份配置（广播风暴），弹窗路径也跟着受累；
             // 新起的进程有主动拉取 + 私有缓存兜底，不靠这波重复广播。
-            val sig = "${v.enabled}|$wlCsv|${v.bypassUntilMs}|${v.debug}|$bgCsv|$bgOptsCsv|${v.fontColor}|$batteryCsv|${v.batterySync}|$battery3Csv|${v.batteryKeep}"
+            val sig = "${v.enabled}|$wlCsv|${v.bypassUntilMs}|${v.debug}|$bgCsv|$bgOptsCsv|${v.batterySync}|$battery3Csv|${v.batteryKeep}|$conn3Csv"
             val nowMs = System.currentTimeMillis()
-            if (!force && sig == lastBcSig && nowMs - lastBcAt < 10_000L) return
-            lastBcSig = sig
-            lastBcAt = nowMs
-            for (pkg in Targets.PACKAGES) {
+            // 去重判断与登记必须原子：并发 sync（电量回传线程/设置页操作/拉取回复）
+            // 同时进来时，非原子判断会让两边都以为没发过，重复广播一轮。
+            val shouldSend = synchronized(bcLock) {
+                if (!force && sig == lastBcSig && nowMs - lastBcAt < 10_000L) {
+                    false
+                } else {
+                    lastBcSig = sig
+                    lastBcAt = nowMs
+                    true
+                }
+            }
+            if (!shouldSend) return
+            val targets = configTargets(ctx, includeEarphone, includeSettings)
+            for (pkg in targets) {
                 val intent = Intent(ConfigBus.ACTION).apply {
                     setPackage(pkg)
                     putExtra("token", ConfigBus.TOKEN)
@@ -223,16 +562,16 @@ object ConfSync {
                     putExtra("debug", v.debug)
                     putExtra("bg_map", bgCsv)
                     putExtra("bg_opts", bgOptsCsv)
-                    putExtra("font_color", v.fontColor)
-                    putExtra("battery", batteryCsv)
                     putExtra("battery_sync", v.batterySync)
                     putExtra("battery3", battery3Csv)
+                    putExtra("conn3", conn3Csv)
                     putExtra("battery_keep", v.batteryKeep)
+                    putExtra("seq", seq)
                 }
                 ctx.sendBroadcast(intent)
             }
             val am = StringBuilder()
-            for (pkg in Targets.PACKAGES) {
+            for (pkg in targets) {
                 if (am.isNotEmpty()) am.append("; ")
                 am.append("am broadcast -a ").append(ConfigBus.ACTION)
                     .append(" -p ").append(pkg)
@@ -243,78 +582,81 @@ object ConfSync {
                     .append(" --ez debug ").append(if (v.debug) "true" else "false")
                     .append(" --es bg_map '").append(bgCsv).append("'")
                     .append(" --es bg_opts '").append(bgOptsCsv).append("'")
-                    .append(" --ei font_color ").append(v.fontColor)
-                    .append(" --es battery '").append(batteryCsv).append("'")
                     .append(" --ez battery_sync ").append(if (v.batterySync) "true" else "false")
                     .append(" --es battery3 '").append(battery3Csv).append("'")
+                    .append(" --es conn3 '").append(conn3Csv).append("'")
                     .append(" --ez battery_keep ").append(if (v.batteryKeep) "true" else "false")
+                    .append(" --el seq ").append(seq)
             }
             Thread { RootUtil.execSu(am.toString()) }.start()
         } catch (_: Throwable) {}
     }
 
-    /** 给单个（用户自行加进作用域的）包定向发一份当前配置：电量注入要在那些进程里生效。 */
-    fun sendConfigBroadcastTo(ctx: Context, pkg: String) {
+    /** 给单个（用户自行加进作用域的）包定向发一份配置。
+     *  redactWhitelist=true 时不下发白名单（非作用域应用只需要电量三值）。 */
+    fun sendConfigBroadcastTo(ctx: Context, pkg: String, redactWhitelist: Boolean = false) {
         try {
             val v = currentValues(ctx)
             val intent = Intent(ConfigBus.ACTION).apply {
                 setPackage(pkg)
                 putExtra("token", ConfigBus.TOKEN)
                 putExtra("enabled", v.enabled)
-                putExtra("whitelist", v.whitelist.sorted().joinToString(","))
+                putExtra(
+                    "whitelist",
+                    if (redactWhitelist) "" else v.whitelist.sorted().joinToString(","),
+                )
                 putExtra("bypass_until", v.bypassUntilMs)
                 putExtra("debug", v.debug)
                 putExtra("bg_map", FilterConfig.renderBgMap(v.bgMap))
                 putExtra("bg_opts", BgOpt.renderMap(v.bgOpts))
-                putExtra("font_color", v.fontColor)
-                putExtra("battery", FilterConfig.renderBatteryMap(v.battery))
                 putExtra("battery_sync", v.batterySync)
                 putExtra("battery3", FilterConfig.renderBattery3Map(v.battery3))
+                putExtra("conn3", FilterConfig.renderConn3Map(v.conn3))
                 putExtra("battery_keep", v.batteryKeep)
+                putExtra("seq", freshSeq())
             }
             ctx.sendBroadcast(intent)
         } catch (_: Throwable) {}
     }
 
-    /** 双通道同步：文件（普通进程读）+ 广播（系统进程内存收）。 */
-    fun sync(ctx: Context, force: Boolean = false): Boolean {
-        val fileOk = try {
-            val tmp = File(ctx.cacheDir, "miconnectfilter.conf")
-            tmp.writeText(buildConf(ctx))
-            val (code, _) = RootUtil.execSu(
-                "cp ${tmp.absolutePath} $CONF_PATH && chmod 666 $CONF_PATH",
-            )
-            code == 0
-        } catch (_: Throwable) {
-            false
+    private val syncLock = Any()
+
+    /** 双通道同步：文件（普通进程读）+ 广播（系统进程内存收）。
+     *  全程串行：并发 sync 共用同一临时文件会拷到撕裂内容；落盘走
+     *  临时文件 + mv 原子替换，读方永远看到完整一份。文件 644 只读。 */
+    fun sync(ctx: Context, force: Boolean = false, suTimeoutSec: Long = 20): Boolean =
+        synchronized(syncLock) {
+            val seq = freshSeq()
+            val fileOk = try {
+                val tmp = File(ctx.cacheDir, "miconnectfilter.conf")
+                tmp.writeText(buildConf(ctx, seq))
+                val (code, _) = RootUtil.execSu(
+                    "cp ${tmp.absolutePath} $CONF_PATH.new && chmod 644 $CONF_PATH.new && " +
+                        "mv $CONF_PATH.new $CONF_PATH",
+                    suTimeoutSec,
+                )
+                code == 0
+            } catch (_: Throwable) {
+                false
+            }
+            sendConfigBroadcast(ctx, force, seq)
+            fileOk
         }
-        sendConfigBroadcast(ctx, force)
-        return fileOk
-    }
 }
 
 /**
- * 蓝牙设备显示名：优先用户改名后的别名（BluetoothDevice.getAlias，API 30+），
- * 没有别名才用原始广播名。此前只读 name，改过名的设备在应用里一直显示旧名、
- * 白名单里存的备注也永远不更新。
- */
-/**
- * 框架电量存档（设置页进程持有）：蓝牙进程里的 hook 读到 BluetoothDevice 电量后
- * 广播回传到这里，落 prefs 并经配置通道同步给全部进程；断联后各进程注入读数时用。
+ * 三值电量存档（设置页进程持有）：蓝牙扩展进程的 hook 捕获三值后广播回传
+ * 到这里，落 prefs 并经配置通道同步给全部进程；通知栏与融合中心补值读它。
  * 应用内不显示（用户要求），这里只存值。
  */
 object BatteryStore {
-    private const val KEY = "battery_map"
-
-    /** key 形式 MAC（去分隔符大写）-> 电量（0-100）。 */
-    fun map(ctx: Context): Map<String, Int> =
-        FilterConfig.parseBatteryMap(ConfSync.prefs(ctx).getString(KEY, ""))
-
     private const val KEY3 = "battery3_map"
 
     /** key 形式 MAC -> "左,右,盒"。 */
     fun map3(ctx: Context): Map<String, String> =
-        FilterConfig.parseBattery3Map(ConfSync.prefs(ctx).getString(KEY3, "") ?: "")
+        FilterConfig.parseBattery3Map(
+            ConfSync.safeString(ConfSync.prefs(ctx), KEY3, "") ?: ""
+        )
 
     /** 写入一台设备的最新三值；值没变返回 false。 */
     fun update3(ctx: Context, mac: String, tripleCsv: String): Boolean {
@@ -332,16 +674,32 @@ object BatteryStore {
         return true
     }
 
-    /** 写入一台设备的最新电量；值没变返回 false（调用方就不必再同步一轮）。 */
-    fun update(ctx: Context, mac: String, level: Int): Boolean {
+}
+
+/**
+ * 蓝牙进程权威连接态存档（v2.14）：蓝牙进程卡帖三值（槽真实/断开）经
+ * BATTERY_SYNC 回传到这里，落 prefs 并随配置广播下发；设置/融合/耳机
+ * 判定部分连接优先用它，治各进程只看自己数据误判全断联。
+ */
+object ConnStore {
+    private const val KEY = "conn3_map"
+
+    fun map(ctx: Context): Map<String, String> =
+        FilterConfig.parseConn3Map(
+            ConfSync.safeString(ConfSync.prefs(ctx), KEY, "") ?: ""
+        )
+
+    /** 写入一台设备的最新连接态（"左,右,盒,时间戳"）；旧时间戳不覆盖新状态。 */
+    fun update(ctx: Context, mac: String, connCsv: String): Boolean {
         val key = MacUtil.keyOf(mac) ?: return false
-        if (level !in 0..100) return false
+        val st = FilterConfig.parseConnState(connCsv) ?: return false
         val p = ConfSync.prefs(ctx)
-        val cur = FilterConfig.parseBatteryMap(p.getString(KEY, ""))
-        if (cur[key] == level) return false
+        val cur = FilterConfig.parseConn3Map(p.getString(KEY, "") ?: "")
+        val curTs = cur[key]?.let { FilterConfig.parseConnState(it)?.tsMs } ?: -1L
+        if (st.tsMs <= curTs) return false
         val next = LinkedHashMap(cur)
-        next[key] = level
-        p.edit().putString(KEY, FilterConfig.renderBatteryMap(next)).apply()
+        next[key] = FilterConfig.renderConnState(st)
+        p.edit().putString(KEY, FilterConfig.renderConn3Map(next)).commit()
         return true
     }
 }
@@ -355,9 +713,16 @@ object DeviceNames {
         return alias?.takeIf { it.isNotBlank() } ?: raw?.takeIf { it.isNotBlank() }
     }
 
-    /** 当前已配对设备的 MAC -> 显示名；无蓝牙权限时返回空表（调用方静默跳过）。 */
+    @Volatile private var bondedCache: Map<String, String> = emptyMap()
+    @Volatile private var bondedCacheAt: Long = 0L
+
+    /** 当前已配对设备的 MAC -> 显示名；无蓝牙权限时返回空表（调用方静默跳过）。
+     *  30 秒缓存：refreshWhitelist 在主线程调用，bondedDevices 是 binder IPC，
+     *  每次刷新都查会拖慢点击响应（v2.12 审计）。 */
     fun bondedNameMap(): Map<String, String> {
-        return try {
+        val now = System.currentTimeMillis()
+        if (now - bondedCacheAt < 30_000L) return bondedCache
+        val result = try {
             val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter() ?: return emptyMap()
             val out = HashMap<String, String>()
             for (dev in adapter.bondedDevices ?: emptySet()) {
@@ -369,6 +734,9 @@ object DeviceNames {
         } catch (_: Throwable) {
             emptyMap()
         }
+        bondedCache = result
+        bondedCacheAt = now
+        return result
     }
 }
 
@@ -408,8 +776,12 @@ object BgStore {
     fun isNativeVideo(ctx: Context, key: String): Boolean =
         ConfSync.prefs(ctx).getString("bg_mime_$key", "") == "video/mp4"
 
-    /** 直放视频的海报帧文件（列表缩略图/设置预览用，导入时存好，避免每次现抓）。 */
-    fun posterFile(ctx: Context, key: String): File = File(ctx.filesDir, "bg_${key}_poster.jpg")
+    /** 直放视频的海报帧文件（列表缩略图/设置预览用，导入时存好，避免每次现抓）。
+     *  存的是 PNG，后缀就写 .png（旧版 .jpg 后缀存 PNG 内容，已纠正）。 */
+    fun posterFile(ctx: Context, key: String): File = File(ctx.filesDir, "bg_${key}_poster.png")
+
+    private fun legacyPosterFile(ctx: Context, key: String): File =
+        File(ctx.filesDir, "bg_${key}_poster.jpg")
 
     fun savePoster(ctx: Context, key: String, bmp: android.graphics.Bitmap) {
         try {
@@ -421,7 +793,7 @@ object BgStore {
     }
 
     fun posterBitmap(ctx: Context, key: String): android.graphics.Bitmap? = try {
-        val f = posterFile(ctx, key)
+        val f = posterFile(ctx, key).takeIf { it.exists() } ?: legacyPosterFile(ctx, key)
         if (f.exists()) android.graphics.BitmapFactory.decodeFile(f.absolutePath) else null
     } catch (_: Throwable) {
         null
@@ -451,7 +823,7 @@ object BgStore {
             val key = k.removePrefix("bg_ver_")
             if (validKey(key) == null) continue
             if (!exists(ctx, key)) continue
-            val v = p.getLong(k, 0L)
+            val v = ConfSync.safeLong(p, k, 0L)
             if (v > 0) out[key] = v
         }
         return out
@@ -461,8 +833,9 @@ object BgStore {
     fun save(ctx: Context, key: String, bytes: ByteArray, mime: String): Long {
         fileFor(ctx, key).writeBytes(bytes)
         try { posterFile(ctx, key).delete() } catch (_: Throwable) {}
+        try { legacyPosterFile(ctx, key).delete() } catch (_: Throwable) {}
         val p = ConfSync.prefs(ctx)
-        val v = p.getLong("bg_ver_$key", 0L) + 1
+        val v = ConfSync.safeLong(p, "bg_ver_$key", 0L) + 1
         p.edit().putString("bg_mime_$key", mime).putLong("bg_ver_$key", v)
             .remove("bg_frames_$key").apply()
         return v
@@ -472,8 +845,9 @@ object BgStore {
     fun saveFile(ctx: Context, key: String, src: File, mime: String): Long {
         src.copyTo(fileFor(ctx, key), overwrite = true)
         try { posterFile(ctx, key).delete() } catch (_: Throwable) {}
+        try { legacyPosterFile(ctx, key).delete() } catch (_: Throwable) {}
         val p = ConfSync.prefs(ctx)
-        val v = p.getLong("bg_ver_$key", 0L) + 1
+        val v = ConfSync.safeLong(p, "bg_ver_$key", 0L) + 1
         p.edit().putString("bg_mime_$key", mime).putLong("bg_ver_$key", v)
             .remove("bg_frames_$key").apply()
         return v
@@ -483,8 +857,9 @@ object BgStore {
     fun clear(ctx: Context, key: String): Long {
         try { fileFor(ctx, key).delete() } catch (_: Throwable) {}
         try { posterFile(ctx, key).delete() } catch (_: Throwable) {}
+        try { legacyPosterFile(ctx, key).delete() } catch (_: Throwable) {}
         val p = ConfSync.prefs(ctx)
-        val v = p.getLong("bg_ver_$key", 0L) + 1
+        val v = ConfSync.safeLong(p, "bg_ver_$key", 0L) + 1
         p.edit().remove("bg_mime_$key").remove("bg_opt_$key").remove("bg_frames_$key")
             .putLong("bg_ver_$key", v).apply()
         return v
@@ -495,13 +870,13 @@ object BgStore {
         val src = fromKeys.firstOrNull { exists(ctx, it) } ?: return
         val mime = mimeFor(ctx, src) ?: "application/octet-stream"
         val frames = frameInfo(ctx, src)
-        val posterSrc = posterFile(ctx, src)
+        val posterSrc = posterFile(ctx, src).takeIf { it.exists() } ?: legacyPosterFile(ctx, src)
         val hasPoster = posterSrc.exists()
         for (k in toKeys) {
             if (k == src) continue
             fileFor(ctx, src).copyTo(fileFor(ctx, k), overwrite = true)
             val p = ConfSync.prefs(ctx)
-            val v = p.getLong("bg_ver_$k", 0L) + 1
+            val v = ConfSync.safeLong(p, "bg_ver_$k", 0L) + 1
             p.edit().putString("bg_mime_$k", mime).putLong("bg_ver_$k", v)
                 .remove("bg_frames_$k").apply()
             if (frames != null) setFrameInfo(ctx, k, frames.first, frames.second)
@@ -509,6 +884,7 @@ object BgStore {
                 posterSrc.copyTo(posterFile(ctx, k), overwrite = true)
             } else {
                 try { posterFile(ctx, k).delete() } catch (_: Throwable) {}
+                try { legacyPosterFile(ctx, k).delete() } catch (_: Throwable) {}
             }
         }
         for (k in fromKeys) {

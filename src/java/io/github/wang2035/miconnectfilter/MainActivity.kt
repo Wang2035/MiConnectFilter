@@ -39,8 +39,6 @@ class MainActivity : Activity() {
 
     private lateinit var vRoot: TextView
     private lateinit var vLsp: TextView
-    private lateinit var vOs: TextView
-    private lateinit var vTargets: TextView
     private lateinit var bypassState: TextView
     private lateinit var bypassBtn: TextView
     private lateinit var wlCount: TextView
@@ -63,8 +61,22 @@ class MainActivity : Activity() {
     private var pendingBgPoster: android.graphics.Bitmap? = null
     private var pendingBgNote: String? = null
 
+    /** pending 状态串行锁：导入/迁移/保存共用一份 pending，无锁会串图。 */
+    private val pendingLock = Any()
+    /** pending 代次：每次新导入递增，旧回调发现代次变了就丢弃。 */
+    @Volatile private var pendingGen = 0
+
+    /** 缩略图缓存：key+文件版本 -> 位图，onResume 不再全尺寸重解。 */
+    private val thumbCache = HashMap<String, android.graphics.Bitmap>()
+
+    /** 线程回调上 UI 前先查 Activity 还活着（旋转/退出后 showDialog 会崩）。 */
+    private fun uiAlive(): Boolean = !isFinishing && !isDestroyed
+
     private companion object {
         const val REQ_PICK_BG = 4211
+
+        /** 自动检查更新每进程只跑一次：旋转重建 Activity 不重复查。 */
+        @Volatile var autoCheckedThisProcess = false
 
         /** 真机弹窗卡片宽高比（按用户截图量得：卡片 864×987，截图宽 921）。 */
         const val POPUP_CARD_RATIO = 0.875f
@@ -163,12 +175,29 @@ class MainActivity : Activity() {
 
     // ---------- 生命周期 ----------
 
+    /** prefs 类型安全读：旧版本若把某键存成别的类型，getX 会抛
+     *  ClassCastException 直接闪退；读坏就删键回默认，保住打开应用。 */
+    private fun prefBool(key: String, def: Boolean): Boolean = try {
+        prefs.getBoolean(key, def)
+    } catch (_: Throwable) {
+        try { prefs.edit().remove(key).apply() } catch (_: Throwable) {}
+        def
+    }
+
+    private fun prefInt(key: String, def: Int): Int = try {
+        prefs.getInt(key, def)
+    } catch (_: Throwable) {
+        try { prefs.edit().remove(key).apply() } catch (_: Throwable) {}
+        def
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         prefs = ConfSync.prefs(this)
         BgStore.migrateIfNeeded(this)
         bypassMinutes = FilterCore.clampBypassMinutes(
-            prefs.getInt("bypass_minutes", FilterCore.MAX_BYPASS_MINUTES),
+            prefInt("bypass_minutes", FilterCore.MAX_BYPASS_MINUTES),
         )
         dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
@@ -178,15 +207,90 @@ class MainActivity : Activity() {
         subC = if (dark) "#98989F" else "#8E8E93"
         chipBg = if (dark) "#2C2C2E" else "#F2F2F7"
         dividerC = if (dark) "#38383A" else "#EFEFF4"
-        window.statusBarColor = Color.parseColor(bg)
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        setContentView(buildUi())
+        try {
+            window.statusBarColor = Color.parseColor(bg)
+            window.navigationBarColor = Color.parseColor(bg)
+        } catch (_: Throwable) {}
+        // 状态栏图标明暗在 setContentView 之后设（applySystemBars）：
+        // decor 未建时取 insetsController 内部 NPE，v2.2 主页打不开
+        // 就是这个，v2.3 靠 try 兜住没崩但明暗一直没生效
+        // 界面构建失败不许拖死整个应用：兜底显示错误，用户截图即可定位，
+        // 白名单等数据在 prefs 里不受影响
+        try {
+            setContentView(buildUi())
+        } catch (t: Throwable) {
+            try {
+                val sw = java.io.StringWriter()
+                t.printStackTrace(java.io.PrintWriter(sw))
+                java.io.File(filesDir, "last_crash.txt").writeText(
+                    "buildUi failed time=${System.currentTimeMillis()}\n$sw"
+                )
+            } catch (_: Throwable) {}
+            setContentView(TextView(this).apply {
+                text = "界面加载失败，请截图发给开发者：\n${t.javaClass.simpleName}: ${t.message}"
+                textSize = 15f
+                setPadding(dp(20), dp(60), dp(20), dp(20))
+            })
+            applySystemBars()
+            return
+        }
+        applySystemBars()
+        showLastCrashIfAny()
         // 上次没走完的导入残留（取消选目标等）清掉，不长期占着
         try { java.io.File(cacheDir, "pending_bg.zip").delete() } catch (_: Throwable) {}
         try { java.io.File(cacheDir, "bg_frames_tmp").deleteRecursively() } catch (_: Throwable) {}
         migrateFontColorPref()
         migrateNativeVideos()
+    }
+
+    /** 状态栏/导航栏图标明暗。必须 setContentView 之后调用：
+     *  decor 未建时 PhoneWindow.getInsetsController 内部 NPE。 */
+    private fun applySystemBars() {
+        try {
+            // 新 API 走 WindowInsetsController（targetSdk 36 下
+            // statusBarColor 已失效、旧 flag 不可靠），旧系统留 flag 兜底
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** 上次崩溃堆栈弹窗：复制/导出/先留着/知道了（知道了才清除）。 */
+    private fun showLastCrashIfAny() {
+        val crash = CrashLog.read(this) ?: return
+        window.decorView.post {
+            if (!uiAlive()) return@post
+            try {
+                MiuixUi.showDialog(
+                    this,
+                    title = "上次崩溃记录",
+                    message = crash,
+                    positiveText = "知道了",
+                    onPositive = { CrashLog.clear(this) },
+                    negativeText = "先留着",
+                    extraText = "导出",
+                    onExtra = { exportCrashText(crash) },
+                    extra2Text = "复制",
+                    onExtra2 = {
+                        try {
+                            val cm = getSystemService(android.content.ClipboardManager::class.java)
+                            cm?.setPrimaryClip(
+                                android.content.ClipData.newPlainText("MiConnectFilter crash", crash),
+                            )
+                            toast("崩溃记录已复制")
+                        } catch (_: Throwable) {
+                            toast("复制失败")
+                        }
+                    },
+                    scrollMessage = true,
+                )
+            } catch (_: Throwable) {}
+        }
     }
 
     /** v1.41 前字体颜色是全局一档；迁到每个背景自己的设置里，迁完清掉全局值免得误会。 */
@@ -209,6 +313,8 @@ class MainActivity : Activity() {
      */
     private fun migrateNativeVideos() {
         Thread {
+            // 与用户导入共用 pending：整段串行，防迁移把用户刚选的图冲掉
+            synchronized(pendingLock) {
             try {
                 var changed = false
                 for (key in BgStore.keys(this)) {
@@ -242,27 +348,28 @@ class MainActivity : Activity() {
                     pendingBgTotalMs = 0L
                 }
                 if (changed) {
-                    runOnUiThread { refreshBgUi() }
+                    runOnUiThread { if (uiAlive()) refreshBgUi() }
                     syncAsync(showError = false)
                 }
             } catch (_: Throwable) {}
+            }
         }.start()
     }
 
-    private var autoUpdateChecked = false
-
     override fun onResume() {
         super.onResume()
-        refreshWhitelist()
-        refreshBgUi()
-        runChecks()
-        syncAsync(showError = false)
+        // 每步独立兜底：任一非关键初始化失败不许拖死整个应用
+        try { refreshWhitelist() } catch (_: Throwable) {}
+        try { refreshBgUi() } catch (_: Throwable) {}
+        try { runChecks() } catch (_: Throwable) {}
+        try { syncAsync(showError = false) } catch (_: Throwable) {}
         handler.removeCallbacks(ticker)
         handler.post(ticker)
-        if (!autoUpdateChecked) {
-            autoUpdateChecked = true
-            // 自动检查放在 onResume：onCreate 阶段弹的窗会被开场转场吞掉（一闪而过）
-            checkUpdate(auto = true)
+        if (!autoCheckedThisProcess) {
+            autoCheckedThisProcess = true
+            // 自动检查放在 onResume：onCreate 阶段弹的窗会被开场转场吞掉（一闪而过）；
+            // 标记放 companion，旋转重建不重复查（每次打开应用仍查一次）
+            try { checkUpdate(auto = true) } catch (_: Throwable) {}
         }
     }
 
@@ -276,10 +383,31 @@ class MainActivity : Activity() {
     private fun buildUi(): ScrollView {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), statusBarHeight() + dp(14), dp(16), dp(20))
+            setPadding(dp(16), dp(14), dp(16), dp(20))
             setBackgroundColor(Color.parseColor(bg))
         }
-        root.addView(txt("妙享快连", 26f, titleC, bold = true))
+        // 标题行：大标题 + 右上角重启作用域按钮，垂直居中
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        titleRow.addView(txt("妙享快连", 26f, titleC, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        })
+        titleRow.addView(capsule("重启作用域应用", filled = false).apply {
+            setOnClickListener { confirmRestartScope() }
+            textSize = 13f
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        })
+        root.addView(titleRow)
         root.addView(txt("小米耳机弹窗白名单", 13f, subC).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -290,21 +418,6 @@ class MainActivity : Activity() {
         val statusCard = card()
         vRoot = valueText(); statusCard.addView(row("Root", vRoot))
         vLsp = valueText(); statusCard.addView(row("LSPosed", vLsp))
-        vOs = valueText(); statusCard.addView(row("系统", vOs))
-        vTargets = valueText(); statusCard.addView(row("作用域应用", vTargets))
-        val restartBtn = capsule("重启作用域应用", filled = false).apply {
-            setOnClickListener { confirmRestartScope() }
-            // 状态卡里只做个小按钮靠右放，不整行占高
-            setPadding(dp(16), dp(7), dp(16), dp(7))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                gravity = Gravity.END
-                topMargin = dp(4)
-                bottomMargin = dp(6)
-            }
-        }
-        statusCard.addView(restartBtn)
         root.addView(statusCard)
 
         // 临时放行（独立卡片，整体排在第 2 张）
@@ -344,20 +457,20 @@ class MainActivity : Activity() {
 
         // 过滤
         val ctlCard = card()
-        val batterySyncSwitch = MiuixUi.MiuixSwitch(this, prefs.getBoolean("battery_sync", true)).apply {
+        val batterySyncSwitch = MiuixUi.MiuixSwitch(this, prefBool("battery_sync", true)).apply {
             onCheckedChange = { on ->
                 prefs.edit().putBoolean("battery_sync", on).apply()
                 syncAsync(showError = true)
             }
         }
-        ctlCard.addView(switchRow("断联电量显示", "断开时把左/右/盒电量补进通知卡，补的值后标「断」。", batterySyncSwitch))
-        val batteryKeepSwitch = MiuixUi.MiuixSwitch(this, prefs.getBoolean("battery_keep", true)).apply {
+        ctlCard.addView(switchRow("断联电量显示", "断开时把左/右/盒电量补进通知卡、融合中心、小米耳机和设置，补的值标「断」。", batterySyncSwitch))
+        val batteryKeepSwitch = MiuixUi.MiuixSwitch(this, prefBool("battery_keep", true)).apply {
             onCheckedChange = { on ->
                 prefs.edit().putBoolean("battery_keep", on).apply()
                 syncAsync(showError = true)
             }
         }
-        ctlCard.addView(switchRow("全断联时保留电量", "全部断开后通知卡保留；关掉恢复原样。", batteryKeepSwitch))
+        ctlCard.addView(switchRow("全断联时保留电量", "全部断开后通知卡、融合中心、小米耳机和设置仍显示电量；关掉恢复原样。", batteryKeepSwitch))
 
         // 弹窗背景（可按设备分别设置）
         val bgCard = card()
@@ -397,7 +510,7 @@ class MainActivity : Activity() {
 
         // 白名单
         val wlCard = card()
-        val enableSwitch = MiuixUi.MiuixSwitch(this, prefs.getBoolean("enabled", true)).apply {
+        val enableSwitch = MiuixUi.MiuixSwitch(this, prefBool("enabled", true)).apply {
             onCheckedChange = { on ->
                 prefs.edit().putBoolean("enabled", on).apply()
                 syncAsync(showError = true)
@@ -424,17 +537,32 @@ class MainActivity : Activity() {
         root.addView(ctlCard)
         // 日志（独立卡片，倒数第二张）
         val diagCard = card()
-        val debugSwitch = MiuixUi.MiuixSwitch(this, prefs.getBoolean("debug", false)).apply {
+        val debugSwitch = MiuixUi.MiuixSwitch(this, prefBool("debug", false)).apply {
             onCheckedChange = { on ->
                 prefs.edit().putBoolean("debug", on).apply()
                 syncAsync(showError = true)
             }
         }
         diagCard.addView(row("诊断日志", debugSwitch))
-        val diagBtn = capsule("查看日志", filled = false).apply {
-            setOnClickListener { showDiagLog() }
+        val diagBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
         }
-        diagCard.addView(diagBtn)
+        diagBtnRow.addView(capsule("查看日志", filled = false).apply {
+            setOnClickListener { showDiagLog() }
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ).apply { topMargin = dp(8); bottomMargin = dp(8); rightMargin = dp(5) }
+        })
+        diagBtnRow.addView(capsule("导出", filled = false).apply {
+            setOnClickListener { exportDiag() }
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ).apply { topMargin = dp(8); bottomMargin = dp(8); leftMargin = dp(5) }
+        })
+        diagCard.addView(diagBtnRow)
         root.addView(diagCard)
 
         // 关于：项目地址单独一栏（用户要求，不再放页脚小字）
@@ -470,6 +598,9 @@ class MainActivity : Activity() {
         refreshBgUi()
         return ScrollView(this).apply {
             setBackgroundColor(Color.parseColor(bg))
+            // 状态栏避让落在 ScrollView 本身：clipToPadding 默认 true，
+            // 滚动后内容在状态栏下方被裁，不再钻上去和时钟重叠
+            setPadding(0, statusBarHeight(), 0, 0)
             addView(root)
         }
     }
@@ -485,16 +616,27 @@ class MainActivity : Activity() {
         }
     }
 
+    private var lastBypassUiText: String? = null
+
     private fun updateBypassUi() {
         if (!::bypassState.isInitialized) return
         val until = ConfSync.effectiveBypassUntil(prefs)
-        if (until > 0) {
+        // 1 秒 ticker 只在页面前台跑；文本没变就不刷控件（未开启时
+        // 每秒 setText+parseColor 是纯浪费）
+        val stateText = if (until > 0) {
             val remainSec = ((until - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
-            bypassState.text = "剩 ${remainSec / 60}:${"%02d".format(remainSec % 60)}"
+            "剩 ${remainSec / 60}:${"%02d".format(remainSec % 60)}"
+        } else {
+            "未开启"
+        }
+        val uiKey = "$stateText|$bypassMinutes"
+        if (uiKey == lastBypassUiText) return
+        lastBypassUiText = uiKey
+        bypassState.text = stateText
+        if (until > 0) {
             bypassState.setTextColor(Color.parseColor(warn))
             bypassBtn.text = "恢复拦截"
         } else {
-            bypassState.text = "未开启"
             bypassState.setTextColor(Color.parseColor(subC))
             bypassBtn.text = "暂停拦截 $bypassMinutes 分钟"
         }
@@ -607,6 +749,35 @@ class MainActivity : Activity() {
 
     // ---------- 弹窗背景 ----------
 
+    /** 按长边上限采样解码文件（缩略图/首帧用，不全尺寸进内存）。 */
+    private fun decodeSampledFile(path: String, maxDim: Int): android.graphics.Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim && sample < 64) {
+            sample *= 2
+        }
+        return android.graphics.BitmapFactory.decodeFile(
+            path,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    }
+
+    private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int): android.graphics.Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim && sample < 64) {
+            sample *= 2
+        }
+        return android.graphics.BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    }
+
     private fun refreshBgUi() {
         if (!::bgBox.isInitialized) return
         BgStore.migrateIfNeeded(this)
@@ -636,16 +807,37 @@ class MainActivity : Activity() {
             clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(dp(64), dp(44)).apply { rightMargin = dp(12) }
         }
-        // 缩略图只显示静态首帧（设置页不播动态图，省性能）
+        // 缩略图只显示静态首帧（设置页不播动态图，省性能）；后台采样解码 +
+        // 缓存，旧版主线程全尺寸解码、每次 onResume 重解一遍
         try {
             val f = BgStore.fileFor(this, key)
-            thumb.setImageBitmap(
-                when {
-                    BgStore.isNativeVideo(this, key) -> BgStore.posterBitmap(this, key)
-                    BgStore.isVideo(this, key) -> firstFrameOfBundle(f)
-                    else -> android.graphics.BitmapFactory.decodeFile(f.absolutePath)
-                },
-            )
+            val cacheKey = "$key:${f.lastModified()}:${f.length()}"
+            val cached = synchronized(thumbCache) { thumbCache[cacheKey] }
+            if (cached != null) {
+                thumb.setImageBitmap(cached)
+            } else {
+                thumb.tag = cacheKey
+                Thread {
+                    val bmp = try {
+                        when {
+                            BgStore.isNativeVideo(this, key) -> BgStore.posterBitmap(this, key)
+                            BgStore.isVideo(this, key) -> firstFrameOfBundle(f)
+                            else -> decodeSampledFile(f.absolutePath, 256)
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (bmp != null) {
+                        synchronized(thumbCache) {
+                            if (thumbCache.size > 24) thumbCache.clear()
+                            thumbCache[cacheKey] = bmp
+                        }
+                        runOnUiThread {
+                            if (uiAlive() && thumb.tag == cacheKey) thumb.setImageBitmap(bmp)
+                        }
+                    }
+                }.start()
+            }
         } catch (_: Throwable) {}
         rowL.addView(thumb)
         val texts = LinearLayout(this).apply {
@@ -755,11 +947,13 @@ class MainActivity : Activity() {
         val uri = data?.data ?: return
         importUiActive = true
         showImportProgress(null)
+        val gen = ++pendingGen
         Thread {
-            val err = processBgImage(uri)
+            val err = synchronized(pendingLock) { processBgImage(uri) }
             runOnUiThread {
                 importUiActive = false
                 hideImportProgress()
+                if (!uiAlive() || gen != pendingGen) return@runOnUiThread
                 if (err == null) {
                     pendingBgNote?.let { toast(it) }
                     pendingBgNote = null
@@ -929,8 +1123,12 @@ class MainActivity : Activity() {
             else -> null
         }
         if (gifBytes != null) {
-            val decoded = try { GifDecoder.decode(gifBytes) } catch (_: Throwable) { null }
-                ?: return null to null
+            // 预览总预算 16M 像素、长边 720：旧版无预算全量驻留
+            val decoded = try {
+                GifDecoder.decode(gifBytes, maxDim = 720, maxTotalPx = 16_000_000L)
+            } catch (_: Throwable) {
+                null
+            } ?: return null to null
             if (decoded.size < 2) return null to null
             val frames = decoded.map { f ->
                 android.graphics.Bitmap.createBitmap(
@@ -949,30 +1147,27 @@ class MainActivity : Activity() {
             return try {
                 java.util.zip.ZipFile(zip).use { z ->
                     var fps = 30
-                    z.getEntry("meta.txt")?.let { e ->
+                    z.getEntry("meta.txt")?.takeIf { it.size <= 64 * 1024 }?.let { e ->
                         val text = z.getInputStream(e).bufferedReader().readText()
                         Regex("fps=(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
                             ?.let { if (it in 1..120) fps = it }
                     }
-                    val entries = z.entries().asSequence()
+                    val allEntries = z.entries().asSequence()
                         .filter { it.name.endsWith(".jpg") }
                         .sortedBy { it.name }
                         .toList()
-                    if (entries.size < 2) return null to null
+                    if (allEntries.size < 2) return null to null
+                    // 预览预算：最多 300 帧抽样、单条目 8MB、总像素 16M
+                    val stride = maxOf(1, (allEntries.size + 299) / 300)
+                    val entries = allEntries.filterIndexed { i, _ -> i % stride == 0 }
                     val frames = ArrayList<android.graphics.Bitmap>(entries.size)
+                    var totalPx = 0L
                     for (e in entries) {
+                        if (e.size > 8L * 1024 * 1024) continue
                         val bytes = z.getInputStream(e).use { it.readBytes() }
-                        val bounds = android.graphics.BitmapFactory.Options().apply {
-                            inJustDecodeBounds = true
-                        }
-                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        var sample = 1
-                        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                        while (maxDim / (sample * 2) >= 1080 && sample < 16) sample *= 2
-                        val bmp = android.graphics.BitmapFactory.decodeByteArray(
-                            bytes, 0, bytes.size,
-                            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
-                        ) ?: continue
+                        val bmp = decodeSampledBytes(bytes, 720) ?: continue
+                        totalPx += bmp.width.toLong() * bmp.height
+                        if (totalPx > 16_000_000L && frames.size >= 2) break
                         frames.add(bmp)
                     }
                     if (frames.size < 2) null to null
@@ -995,7 +1190,10 @@ class MainActivity : Activity() {
         viaLongPress: Boolean = false,
     ) {
         val kind: Int
-        val firstFrame: android.graphics.Bitmap?
+        // 首帧后台解码回填：旧版点击背景行时主线程同步解码 1440 首帧
+        // （视频还要抽帧）才弹面板，反应慢（v2.12 审计）。面板先弹，
+        // 解码完再填预览；poster 已在内存时直接用。
+        var firstFrame: android.graphics.Bitmap? = if (isNew) pendingBgPoster else null
         var cur: BgOpt
         if (isNew) {
             kind = when {
@@ -1003,9 +1201,6 @@ class MainActivity : Activity() {
                 pendingBgMime == "video/mp4" -> 3
                 pendingBgMime == "image/webp" -> 2
                 else -> 0
-            }
-            firstFrame = pendingBgPoster ?: pendingBgBytes?.let {
-                try { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) } catch (_: Throwable) { null }
             }
             cur = pendingBgOpt
         } else {
@@ -1016,17 +1211,6 @@ class MainActivity : Activity() {
                 BgStore.isVideo(this, key) -> 1
                 BgStore.isAnimated(this, key) -> 2
                 else -> 0
-            }
-            firstFrame = try {
-                when {
-                    BgStore.isNativeVideo(this, key) ->
-                        BgStore.posterBitmap(this, key)
-                            ?: firstFrameOfVideoFile(BgStore.fileFor(this, key))
-                    BgStore.isVideo(this, key) -> firstFrameOfBundle(BgStore.fileFor(this, key))
-                    else -> android.graphics.BitmapFactory.decodeFile(BgStore.fileFor(this, key).absolutePath)
-                }
-            } catch (_: Throwable) {
-                null
             }
             cur = BgStore.optFor(this, key)
         }
@@ -1115,6 +1299,7 @@ class MainActivity : Activity() {
         var playLastReal = 0L
         var playRunning = false
         var playLoading = false
+        var sheetAlive = true
         var webpAnim: android.graphics.drawable.AnimatedImageDrawable? = null
         val playBtn = txt("播放预览", 15f, accent).apply {
             setPadding(dp(4), dp(10), dp(4), dp(2))
@@ -1186,6 +1371,9 @@ class MainActivity : Activity() {
                 val loaded = loadPreviewFrames(isNew, editKey)
                 runOnUiThread {
                     playLoading = false
+                    // 面板已关就别再 begin：旧版加载完成无条件重启播放，
+                    // Handler 在已销毁的弹窗上无限循环泄漏
+                    if (!sheetAlive || !uiAlive()) return@runOnUiThread
                     if (loaded.first == null || loaded.second == null) {
                         playBtn.text = "播放预览"
                         toast("这个背景没法预览播放")
@@ -1198,34 +1386,39 @@ class MainActivity : Activity() {
             }.start()
         }
         fun startWebpPreview() {
-            try {
-                val bytes = if (isNew) {
-                    pendingBgBytes
-                } else {
-                    editKeys?.firstOrNull()?.let {
-                        try { BgStore.fileFor(this@MainActivity, it).readBytes() }
-                        catch (_: Throwable) { null }
+            // 读文件+解码后台跑，点击立刻给「准备中…」反馈（v2.12 审计）
+            if (playLoading) return
+            playLoading = true
+            playBtn.text = "准备中…"
+            Thread {
+                val d = try {
+                    val bytes = if (isNew) {
+                        pendingBgBytes
+                    } else {
+                        editKeys?.firstOrNull()?.let {
+                            try { BgStore.fileFor(this@MainActivity, it).readBytes() }
+                            catch (_: Throwable) { null }
+                        }
+                    }
+                    if (bytes == null) null else android.graphics.ImageDecoder.decodeDrawable(
+                        android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
+                    )
+                } catch (_: Throwable) { null }
+                runOnUiThread {
+                    playLoading = false
+                    if (!sheetAlive || !uiAlive()) return@runOnUiThread
+                    if (d is android.graphics.drawable.AnimatedImageDrawable) {
+                        webpAnim = d
+                        preview.setImageDrawable(d)
+                        d.start()
+                        playRunning = true
+                        playBtn.text = "停止预览"
+                    } else {
+                        playBtn.text = "播放预览"
+                        toast("这个背景没法预览播放")
                     }
                 }
-                if (bytes == null) {
-                    toast("这个背景没法预览播放")
-                    return
-                }
-                val d = android.graphics.ImageDecoder.decodeDrawable(
-                    android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
-                )
-                if (d is android.graphics.drawable.AnimatedImageDrawable) {
-                    webpAnim = d
-                    preview.setImageDrawable(d)
-                    d.start()
-                    playRunning = true
-                    playBtn.text = "停止预览"
-                } else {
-                    toast("这个背景没法预览播放")
-                }
-            } catch (_: Throwable) {
-                toast("这个背景没法预览播放")
-            }
+            }.start()
         }
         playBtn.setOnClickListener {
             when {
@@ -1256,8 +1449,8 @@ class MainActivity : Activity() {
         }
         content.addView(zoomLabelRow)
         val zoom = android.widget.SeekBar(this).apply {
-            max = 100
-            progress = cur.scalePct - 100
+            max = 200 // 100% + 200 = 300%，与 BgOpt 规格一致（旧版只到 200%）
+            progress = (cur.scalePct - 100).coerceIn(0, 200)
             progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(accent))
             progressBackgroundTintList = android.content.res.ColorStateList.valueOf(
                 Color.parseColor(if (dark) "#3A3A3C" else "#D8D8DE"),
@@ -1402,16 +1595,53 @@ class MainActivity : Activity() {
                     pendingBgOpt = cur
                     savePendingBg(curKeys)
                 } else if (editKeys != null) {
-                    if (curKeys != editKeys) BgStore.move(this, editKeys, curKeys)
-                    for (k in curKeys) BgStore.setOpt(this, k, cur)
-                    refreshBgUi()
-                    syncAsync(showError = true)
-                    toast("已保存，下次弹窗生效")
+                    Thread {
+                        try {
+                            if (curKeys != editKeys) BgStore.move(this, editKeys, curKeys)
+                            for (k in curKeys) BgStore.setOpt(this, k, cur)
+                        } catch (_: Throwable) {}
+                        runOnUiThread {
+                            if (!uiAlive()) return@runOnUiThread
+                            refreshBgUi()
+                            syncAsync(showError = true)
+                            toast("已保存，下次弹窗生效")
+                        }
+                    }.start()
                 }
             },
             negativeText = if (!isNew && viaLongPress) "关闭" else "取消",
         )
-        sheetDialog.setOnDismissListener { stopPreviewPlay() }
+        sheetDialog.setOnDismissListener {
+            sheetAlive = false
+            stopPreviewPlay()
+        }
+        if (firstFrame == null) {
+            val editKey = editKeys?.firstOrNull()
+            val newBytes = if (isNew) pendingBgBytes else null
+            Thread {
+                val bmp = try {
+                    when {
+                        isNew -> newBytes?.let { decodeSampledBytes(it, 1440) }
+                        editKey == null -> null
+                        BgStore.isNativeVideo(this, editKey) ->
+                            BgStore.posterBitmap(this, editKey)
+                                ?: firstFrameOfVideoFile(BgStore.fileFor(this, editKey))
+                        BgStore.isVideo(this, editKey) ->
+                            firstFrameOfBundle(BgStore.fileFor(this, editKey))
+                        else -> decodeSampledFile(BgStore.fileFor(this, editKey).absolutePath, 1440)
+                    }
+                } catch (_: Throwable) { null }
+                if (bmp != null) {
+                    runOnUiThread {
+                        if (!uiAlive() || !sheetAlive || playRunning) return@runOnUiThread
+                        firstFrame = bmp
+                        previewBmp = bmp
+                        preview.setImageBitmap(bmp)
+                        updatePreview()
+                    }
+                }
+            }.start()
+        }
         scrollContent.post {
             val maxH = (resources.displayMetrics.heightPixels * 0.58f).toInt()
             if (scrollContent.height > maxH) {
@@ -1543,31 +1773,52 @@ class MainActivity : Activity() {
     }
 
     private fun savePendingBg(keys: List<String>) {
-        val bytes = pendingBgBytes
-        val file = pendingBgFile
-        if (bytes == null && file == null) return
-        for (key in keys) {
-            if (file != null) BgStore.saveFile(this, key, file, pendingBgMime)
-            else BgStore.save(this, key, bytes!!, pendingBgMime)
-            BgStore.setOpt(this, key, pendingBgOpt)
-            if ((pendingBgMime == "image/gif" || pendingBgMime == "video/frames") && pendingBgFrames > 0) {
-                BgStore.setFrameInfo(this, key, pendingBgFrames, pendingBgTotalMs)
+        // 拷贝上百 MB 的帧包不能在主线程做（旧版直接拷、异常未捕获会崩）：
+        // 后台串行保存，完成回 UI 刷新
+        Thread {
+            var err: String? = null
+            synchronized(pendingLock) {
+                try {
+                    val bytes = pendingBgBytes
+                    val file = pendingBgFile
+                    if (bytes == null && file == null) {
+                        err = "没有待保存的背景"
+                    } else {
+                        for (key in keys) {
+                            if (file != null) BgStore.saveFile(this, key, file, pendingBgMime)
+                            else BgStore.save(this, key, bytes!!, pendingBgMime)
+                            BgStore.setOpt(this, key, pendingBgOpt)
+                            if ((pendingBgMime == "image/gif" || pendingBgMime == "video/frames") && pendingBgFrames > 0) {
+                                BgStore.setFrameInfo(this, key, pendingBgFrames, pendingBgTotalMs)
+                            }
+                            if (pendingBgMime == "video/mp4") {
+                                if (pendingBgTotalMs > 0) BgStore.setFrameInfo(this, key, 0, pendingBgTotalMs)
+                                pendingBgPoster?.let { BgStore.savePoster(this, key, it) }
+                            }
+                        }
+                        pendingBgBytes = null
+                        if (file != null) {
+                            try { file.delete() } catch (_: Throwable) {}
+                            pendingBgFile = null
+                        }
+                        pendingBgFrames = 0
+                        pendingBgPoster = null
+                    }
+                } catch (t: Throwable) {
+                    err = "保存失败：${t.message ?: "未知错误"}"
+                }
             }
-            if (pendingBgMime == "video/mp4") {
-                if (pendingBgTotalMs > 0) BgStore.setFrameInfo(this, key, 0, pendingBgTotalMs)
-                pendingBgPoster?.let { BgStore.savePoster(this, key, it) }
+            runOnUiThread {
+                if (!uiAlive()) return@runOnUiThread
+                if (err == null) {
+                    refreshBgUi()
+                    syncAsync(showError = true)
+                    toast("背景已设置，下次弹窗生效")
+                } else {
+                    toast(err!!)
+                }
             }
-        }
-        pendingBgBytes = null
-        if (file != null) {
-            try { file.delete() } catch (_: Throwable) {}
-            pendingBgFile = null
-        }
-        pendingBgFrames = 0
-        pendingBgPoster = null
-        refreshBgUi()
-        syncAsync(showError = true)
-        toast("背景已设置，下次弹窗生效")
+        }.start()
     }
 
     /** 读入所选图片存进 pending：GIF/动态 WebP 原样（≤12MB）；静态图原文件原样存（不压缩）；视频走抽帧。成功返回 null。 */
@@ -1579,9 +1830,21 @@ class MainActivity : Activity() {
             return processBgVideo(uri)
         }
         return try {
-            val raw = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return "读不到这个文件"
-            if (raw.size > 64 * 1024 * 1024) return "文件太大了（超过 64MB）"
+            // 流式读入并限长：旧版 readBytes 全量进内存才查 64MB，
+            // 选个几百 MB 的文件直接把设置页进程撑爆
+            val raw = contentResolver.openInputStream(uri)?.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 64L * 1024 * 1024) return "文件太大了（超过 64MB）"
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: return "读不到这个文件"
             // 选择器没报类型的视频：MP4/MOV 的 ftyp 魔数在第 5~8 字节
             if (raw.size >= 8 && raw.copyOfRange(4, 8).toString(Charsets.US_ASCII) == "ftyp") {
                 return processBgVideo(uri)
@@ -2138,7 +2401,9 @@ class MainActivity : Activity() {
             val e = z.entries().asSequence()
                 .filter { it.name.endsWith(".jpg") }
                 .minByOrNull { it.name } ?: return null
-            z.getInputStream(e).use { android.graphics.BitmapFactory.decodeStream(it) }
+            if (e.size > 16L * 1024 * 1024) return null
+            val bytes = z.getInputStream(e).use { it.readBytes() }
+            decodeSampledBytes(bytes, 720)
         }
     } catch (_: Throwable) {
         null
@@ -2151,10 +2416,15 @@ class MainActivity : Activity() {
             message = "「${BgStore.labelFor(this, keys.first())}」的弹窗背景将被删除，恢复原来的样子。",
             positiveText = "删除",
             onPositive = {
-                for (key in keys) BgStore.clear(this, key)
-                refreshBgUi()
-                syncAsync(showError = true)
-                toast("已删除")
+                Thread {
+                    for (key in keys) BgStore.clear(this, key)
+                    runOnUiThread {
+                        if (!uiAlive()) return@runOnUiThread
+                        refreshBgUi()
+                        syncAsync(showError = true)
+                        toast("已删除")
+                    }
+                }.start()
             },
             negativeText = "取消",
         )
@@ -2162,21 +2432,54 @@ class MainActivity : Activity() {
 
     // ---------- 重启作用域 ----------
 
-    private fun confirmRestartScope() {
-        MiuixUi.showDialog(
-            this,
-            title = "重启作用域应用？",
-            message = "用 root 结束这 4 个应用的进程，它们会自动重新启动并加载模块。蓝牙会短暂断开重连。",
-            positiveText = "重启",
-            onPositive = { restartScope() },
-            negativeText = "取消",
-        )
+    /** 重启名单按 LSPosed 实际勾选：读 modules_config.db scope 表，
+     *  勾了哪个重启哪个（小米耳机/设置勾了就一起重启，没勾不重启）；
+     *  库读不到回退 6 个全重启（诊断 scope 行注明来源）。 */
+    private fun restartTargets(): List<String> =
+        ScopeClassify.restartList(ConfSync.scopeCheckedSet(this), HookApps.PACKAGES)
+
+    private fun restartDialogMessage(pkgs: List<String>, refreshing: Boolean): String {
+        val head = if (pkgs.isEmpty()) {
+            "LSPosed 里没有勾选任何作用域应用，没有可重启的。"
+        } else {
+            "用 root 结束这 ${pkgs.size} 个应用的进程，它们会自动重新启动并加载模块。蓝牙会短暂断开重连。\n\n" +
+                pkgs.joinToString("\n") { pkg -> "· " + (HookApps.LABELS[pkg] ?: pkg) }
+        }
+        return if (refreshing) "$head\n\n正在确认 LSPosed 勾选名单…" else head
     }
 
-    private fun restartScope() {
+    private fun confirmRestartScope() {
+        // 点击立刻弹框（先用上次缓存名单渲染，进主页时 runChecks 已预热），
+        // scope 库后台刷新完再更新名单并启用「重启」——旧版点击后同步等
+        // root 读库（su+脚本定位+查询）才弹框，反应太慢（v2.12 修）。
+        // 名单以刷新结果为准：刷新未完成时重启按钮禁用，不重启错名单。
+        val cached = restartTargets()
+        val handle = MiuixUi.showDialogHandle(
+            this,
+            title = "重启作用域应用？",
+            message = restartDialogMessage(cached, refreshing = true),
+            positiveText = "重启",
+            negativeText = "取消",
+        )
+        handle.setPositiveEnabled(false)
+        Thread {
+            try { ConfSync.refreshScopeFromDbSync(this) } catch (_: Throwable) {}
+            runOnUiThread {
+                if (!uiAlive() || !handle.isShowing) return@runOnUiThread
+                val pkgs = restartTargets()
+                handle.setMessage(restartDialogMessage(pkgs, refreshing = false))
+                if (pkgs.isNotEmpty()) {
+                    handle.positiveAction = { restartScope(pkgs) }
+                    handle.setPositiveEnabled(true)
+                }
+            }
+        }.start()
+    }
+
+    private fun restartScope(pkgs: List<String>) {
         toast("正在重启…")
         Thread {
-            val results = RootUtil.restartScopeApps()
+            val results = RootUtil.restartScopeApps(pkgs)
             val msg = results.joinToString("\n") { (pkg, state) ->
                 val label = HookApps.LABELS[pkg] ?: pkg
                 when (state) {
@@ -2186,6 +2489,7 @@ class MainActivity : Activity() {
                 }
             }
             runOnUiThread {
+                if (!uiAlive()) return@runOnUiThread
                 MiuixUi.showDialog(
                     this, title = "重启结果", message = msg, positiveText = "好",
                 )
@@ -2195,8 +2499,18 @@ class MainActivity : Activity() {
 
     // ---------- 记录 / 状态 ----------
 
-    /** 汇总一份完整排查文本：版本/系统/当前设置/配置文件/logcat 与事件记录。 */
+    /** 汇总一份完整排查文本：版本/系统/当前设置/配置文件/logcat 与事件记录。
+     *  诊断日志开关关时不现生成任何诊断段（processes/logcat/conf/scope
+     *  都是查看时现抓的快照，不受记录开关控制就会「关了还有一堆」）：
+     *  查看与导出都只给极简提示，关=不展示诊断内容。 */
     private fun buildDiagText(): String {
+        if (!prefBool("debug", false)) {
+            val ver = try {
+                packageManager.getPackageInfo(packageName, 0).versionName
+            } catch (_: Throwable) { "?" }
+            return "MiConnectFilter v$ver\n诊断日志已关闭，没有可查看的日志。\n" +
+                "需要排查时先打开「诊断日志」开关，再复现问题后查看或导出。"
+        }
         val sb = StringBuilder()
         try {
             val own = packageManager.getPackageInfo(packageName, 0)
@@ -2222,6 +2536,57 @@ class MainActivity : Activity() {
             "$pkg=${if (ok) "installed" else "missing"}"
         }
         sb.append("targets: ").append(installedList).append("\n\n")
+        // 融合中心 hook 诊断（milink 进程回传）：装没装上、最近判定原因
+        val fusionDiag = try { prefs.getString("fusion_diag", null) } catch (_: Throwable) { null }
+        val fusionAt = try { prefs.getLong("fusion_diag_at", 0L) } catch (_: Throwable) { 0L }
+        val lastCrash = CrashLog.read(this)
+        sb.append("fusion: ").append(fusionDiag ?: "无回传（milink 进程没跑到 hook 或版本旧）")
+        if (fusionAt > 0L) sb.append(" at=").append(java.util.Date(fusionAt).toString())
+        sb.append('\n')
+        // 可选作用域状态：勾选读 LSPosed 作用域库（source=db），读不到
+        // 回退心跳（source=heartbeat）；状态区分未勾选/已勾选未运行/
+        // 运行中未注入/已注入
+        // 同步刷新再读：旧版只触发后台刷新就读缓存，诊断里永远是上次的
+        // source=heartbeat，看不出库读取卡在哪（v2.9 诊断实证）
+        ConfSync.refreshScopeFromDbSync(this)
+        sb.append("scope: source=").append(ConfSync.scopeSource(this))
+            .append(" dbReason=").append(ConfSync.scopeDbReason(this))
+            .append(" checked=").append(
+                try { prefs.getString("scope_checked_csv", null) } catch (_: Throwable) { null },
+            )
+            .append(" restart=").append(restartTargets().joinToString(","))
+            .append(
+                if (ConfSync.scopeCheckedSet(this) == null) " (db unreadable, fallback all)" else "",
+            ).append('\n')
+        fun optionalDiagLine(tag: String, pkg: String, diagKey: String, atKey: String) {
+            val diag = try { prefs.getString(diagKey, null) } catch (_: Throwable) { null }
+            val at = try { prefs.getLong(atKey, 0L) } catch (_: Throwable) { 0L }
+            val checked = ConfSync.scopeChecked(this, pkg)
+            val running = ConfSync.processRunning(pkg)
+            val fresh = ConfSync.heartbeatFresh(this, pkg)
+            sb.append(tag).append(": state=")
+                .append(ScopeClassify.label(checked, running, fresh))
+                .append(" checked=").append(checked)
+                .append(" running=").append(running)
+                .append(" heartbeatFresh=").append(fresh)
+                .append(" enabled=").append(ConfSync.optionalEnabled(this, pkg))
+                .append(' ').append(diag ?: "无回传")
+            if (at > 0L) sb.append(" at=").append(java.util.Date(at).toString())
+            sb.append('\n')
+        }
+        optionalDiagLine("earphone", Targets.EARPHONE, "earphone_diag", "earphone_diag_at")
+        optionalDiagLine("settings", Targets.SETTINGS, "settings_diag", "settings_diag_at")
+        // detail 判定行单独一行（v2.17）：不被 installed 心跳覆盖
+        val detailDiag = try { prefs.getString("settings_detail_diag", null) } catch (_: Throwable) { null }
+        val detailAt = try { prefs.getLong("settings_detail_diag_at", 0L) } catch (_: Throwable) { 0L }
+        sb.append("settings-detail: ").append(detailDiag ?: "无回传")
+        if (detailAt > 0L) sb.append(" at=").append(java.util.Date(detailAt).toString())
+        sb.append('\n')
+        sb.append('\n')
+        sb.append('\n')
+        sb.append("== last crash ==\n").append(lastCrash ?: "无").append("\n\n")
+        sb.append("== last nonfatal error ==\n")
+            .append(CrashLog.readNonFatal(this) ?: "无").append("\n\n")
         val (_, conf) = RootUtil.execSu("cat ${ConfSync.CONF_PATH} 2>/dev/null; ls -l ${ConfSync.CONF_PATH} 2>&1")
         sb.append("== conf file ==\n").append(conf).append("\n\n")
         val (_, ps) = RootUtil.execSu("ps -A -o PID,NAME 2>/dev/null | grep -E 'bluetooth|settings|earphone|milink|mi_connect' | head -30")
@@ -2233,76 +2598,188 @@ class MainActivity : Activity() {
         return sb.toString()
     }
 
-    /** 查看完整日志；导出按钮就在这个弹窗里。 */
+    /** 查看完整日志；导出按钮就在这个弹窗里。点击立刻弹框显示生成中，
+     *  诊断文本（root 读 scope 库/logcat/进程列表等重活）后台生成完再填，
+     *  旧版等全部生成完才弹框，点下去半天没反应（v2.12 修）。 */
     private fun showDiagLog() {
+        val handle = MiuixUi.showDialogHandle(
+            this,
+            title = "日志",
+            message = "正在生成日志…",
+            positiveText = "导出",
+            negativeText = "关闭",
+            extraText = "清除",
+            onExtra = { clearAllLogs() },
+            scrollMessage = true,
+        )
+        handle.setPositiveEnabled(false)
         Thread {
-            val text = buildDiagText()
+            // 生成线程裸奔是 v2.13 前的隐患：buildDiagText 抛任何异常
+            // 都成未捕获异常直接闪退。捕获留痕，弹窗里明说失败。
+            val text = try {
+                buildDiagText()
+            } catch (t: Throwable) {
+                CrashLog.recordNonFatal(this, "showDiagLog/buildDiagText", t)
+                null
+            }
             runOnUiThread {
-                MiuixUi.showDialog(
-                    this,
-                    title = "日志",
-                    message = text,
-                    positiveText = "导出",
-                    onPositive = { exportDiagText(text) },
-                    negativeText = "关闭",
-                    extraText = "清除",
-                    onExtra = { clearAllLogs() },
-                    scrollMessage = true,
-                )
+                try {
+                    if (!uiAlive() || !handle.isShowing) return@runOnUiThread
+                    if (text != null) {
+                        handle.setMessage(text)
+                        handle.positiveAction = { confirmExportDiag(text) }
+                        handle.setPositiveEnabled(true)
+                    } else {
+                        handle.setMessage("日志生成失败，异常已留痕，导出诊断时能看到。")
+                    }
+                } catch (t: Throwable) {
+                    CrashLog.recordNonFatal(this, "showDiagLog/fill", t)
+                }
             }
         }.start()
     }
 
-    /** 清除全部日志：决策日志文件 + logcat 缓冲 + 已导出文件。 */
+    /** 日志卡「导出」按钮：确认框先弹，诊断文本后台并行生成，
+     *  点「导出」时等生成完再落盘（v2.12 修点击无反馈）。 */
+    private fun exportDiag() {
+        val holder = arrayOfNulls<String>(1)
+        val latch = java.util.concurrent.CountDownLatch(1)
+        Thread {
+            try {
+                holder[0] = buildDiagText()
+            } catch (t: Throwable) {
+                CrashLog.recordNonFatal(this, "exportDiag/buildDiagText", t)
+            } finally {
+                latch.countDown()
+            }
+        }.start()
+        if (!uiAlive()) return
+        try {
+            MiuixUi.showDialog(
+                this,
+                title = "导出日志？",
+                message = "日志里包含白名单耳机的全部 MAC 地址，会导出到公共「下载」文件夹。只发给可信的人。",
+                positiveText = "导出",
+                onPositive = {
+                    toast("正在导出…")
+                    Thread {
+                        try {
+                            // 生成线程卡死也不能无限等；超时明说失败
+                            val done = latch.await(180, java.util.concurrent.TimeUnit.SECONDS)
+                            val text = holder[0]
+                            when {
+                                !done -> toast("导出失败：日志生成超时")
+                                text != null -> exportDiagText(text, showStartToast = false)
+                                else -> toast("导出失败：日志生成出错")
+                            }
+                        } catch (t: Throwable) {
+                            CrashLog.recordNonFatal(this, "exportDiag/wait", t)
+                            toast("导出失败：${t.message ?: "未知错误"}")
+                        }
+                    }.start()
+                },
+                negativeText = "取消",
+            )
+        } catch (t: Throwable) {
+            CrashLog.recordNonFatal(this, "exportDiag/showDialog", t)
+            toast("导出失败：弹窗打不开")
+        }
+    }
+
+    private fun confirmExportDiag(text: String) {
+        // 导出含全部白名单 MAC，落公共 Download 前先提示
+        if (!uiAlive()) return
+        try {
+            MiuixUi.showDialog(
+                this,
+                title = "导出日志？",
+                message = "日志里包含白名单耳机的全部 MAC 地址，会导出到公共「下载」文件夹。只发给可信的人。",
+                positiveText = "导出",
+                onPositive = { exportDiagText(text) },
+                negativeText = "取消",
+            )
+        } catch (t: Throwable) {
+            CrashLog.recordNonFatal(this, "confirmExportDiag/showDialog", t)
+            toast("导出失败：弹窗打不开")
+        }
+    }
+
+    /** 清除全部日志：决策日志文件 + logcat 缓冲 + 已导出文件 +
+     *  存量诊断回传行 + 崩溃/非致命留痕，清完查看不立刻再生一堆。
+     *  *_diag_at 心跳时间保留（作用域判定靠它，删了会误判未注入）。 */
     private fun clearAllLogs() {
         Thread {
-            RootUtil.clearLog()
-            RootUtil.execSu("logcat -c 2>/dev/null; rm -f /sdcard/Download/MiConnectFilter-diag.txt")
-            try { java.io.File(cacheDir, "MiConnectFilter-diag.txt").delete() } catch (_: Throwable) {}
+            try {
+                RootUtil.clearLog()
+                RootUtil.execSu("logcat -c 2>/dev/null; rm -f /sdcard/Download/MiConnectFilter-diag.txt")
+                try { java.io.File(cacheDir, "MiConnectFilter-diag.txt").delete() } catch (_: Throwable) {}
+                try {
+                    prefs.edit()
+                        .remove("fusion_diag")
+                        .remove("earphone_diag")
+                        .remove("settings_diag")
+                        .remove("settings_detail_diag")
+                        .apply()
+                } catch (_: Throwable) {}
+                CrashLog.clear(this)
+            } catch (t: Throwable) {
+                CrashLog.recordNonFatal(this, "clearAllLogs", t)
+            }
         }.start()
         toast("日志已清除")
     }
 
-    private fun exportDiagText(text: String) {
-        toast("正在导出…")
+    /** 崩溃记录导出：与诊断导出同路径（cache 写文件 + su 拷 Download）。 */
+    private fun exportCrashText(text: String) =
+        exportTextToDownload(text, "MiConnectFilter-crash.txt", showStartToast = true)
+
+    private fun exportDiagText(text: String, showStartToast: Boolean = true) =
+        exportTextToDownload(text, "MiConnectFilter-diag.txt", showStartToast)
+
+    /**
+     * 落盘公共 Download。v2.12 闪退根因：日志卡「导出」在后台等待线程里
+     * 调到这里，首行 toast 在无 Looper 的后台线程执行抛 RuntimeException，
+     * 且线程体无 try-catch，成未捕获异常直接闪退。现在 toast 线程安全、
+     * 线程体全捕获留痕、失败明说，不再闪退。
+     */
+    private fun exportTextToDownload(text: String, fileName: String, showStartToast: Boolean) {
+        if (showStartToast) toast("正在导出…")
         Thread {
-            val outFile = java.io.File(cacheDir, "MiConnectFilter-diag.txt")
-            outFile.writeText(text)
-            val dest = "/sdcard/Download/MiConnectFilter-diag.txt"
-            val (code, _) = RootUtil.execSu("cp ${outFile.absolutePath} $dest && chmod 644 $dest")
-            runOnUiThread {
-                toast(if (code == 0) "已导出到 下载/MiConnectFilter-diag.txt" else "导出失败：需要 Root")
+            try {
+                val outFile = java.io.File(cacheDir, fileName)
+                outFile.writeText(text)
+                val dest = "/sdcard/Download/$fileName"
+                val (code, _) = RootUtil.execSu("cp ${outFile.absolutePath} $dest && chmod 600 $dest")
+                toast(if (code == 0) "已导出到 下载/$fileName" else "导出失败：需要 Root")
+            } catch (t: Throwable) {
+                CrashLog.recordNonFatal(this, "exportTextToDownload/$fileName", t)
+                toast("导出失败：${t.message ?: "未知错误"}")
             }
         }.start()
     }
 
     private fun runChecks() {
         Thread {
+          try {
             val root = RootUtil.checkRoot()
             val lsp = if (root) RootUtil.checkLspd() else false
-            val installed = HookApps.PACKAGES.count { pkg ->
-                try { packageManager.getPackageInfo(pkg, 0); true } catch (_: Throwable) { false }
-            }
-            val miOs = RootUtil.getProp("ro.mi.os.version.name")
-            val androidVer = RootUtil.getProp("ro.build.version.release")
+            // 刷新可选作用域判定缓存（同步门控/诊断仍用，界面不显示）
+            if (root) ConfSync.refreshScopeFromDb(this, force = true)
             runOnUiThread {
+                if (!uiAlive()) return@runOnUiThread
                 vRoot.text = if (root) "已授权" else "未授权"
                 vLsp.text = if (!root) "需 Root 检测" else if (lsp) "已激活" else "未检测到"
-                vOs.text = when {
-                    miOs.isNotEmpty() && androidVer.isNotEmpty() -> "澎湃 $miOs · Android $androidVer"
-                    miOs.isNotEmpty() -> "澎湃 $miOs"
-                    androidVer.isNotEmpty() -> "Android $androidVer"
-                    else -> "未知"
-                }
-                vTargets.text = "已装 $installed/${HookApps.PACKAGES.size}"
             }
+          } catch (_: Throwable) {}
         }.start()
     }
 
     private fun syncAsync(showError: Boolean) {
         Thread {
-            val ok = ConfSync.sync(this)
-            if (!ok && showError) runOnUiThread { toast("同步失败：需要 Root 授权") }
+            try {
+                val ok = ConfSync.sync(this)
+                if (!ok && showError) runOnUiThread { if (uiAlive()) toast("同步失败：需要 Root 授权") }
+            } catch (_: Throwable) {}
         }.start()
     }
 
@@ -2327,11 +2804,13 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 查 GitHub 仓库最新 Release。auto=true 是打开应用时自动查：1 小时内查过就跳过，
-     * 有新版才弹窗，没有或失败都静默；手动点「检查更新」则无论结果都给反馈。
+     * 查 GitHub 仓库最新 Release。auto=true 是打开应用时自动查（每进程一次，
+     * 旋转不重复），有新版才弹窗，没有或失败都静默；手动点「检查更新」
+     * 则无论结果都给反馈，等待窗可取消。
      */
     @Volatile private var updateCheckRunning = false
     @Volatile private var updateCheckManual = false
+    @Volatile private var updateCheckCancelled = false
     private var updateSpinner: android.app.Dialog? = null
 
     private fun showUpdateSpinner() {
@@ -2350,8 +2829,9 @@ class MainActivity : Activity() {
             message = null,
             content = bar,
             positiveText = null,
-            negativeText = null,
-        ).apply { setCancelable(false) }
+            negativeText = "取消",
+            onNegative = { updateCheckCancelled = true },
+        ).apply { setCancelable(true) }
     }
 
     private fun dismissUpdateSpinner() {
@@ -2360,8 +2840,7 @@ class MainActivity : Activity() {
     }
 
     private fun checkUpdate(auto: Boolean) {
-        val now = System.currentTimeMillis()
-        if (auto && now - prefs.getLong("update_checked_at", 0L) < 3_600_000L) return
+        // 每次打开应用都检查（onResume 首次触发），不再做 1 小时节流
         synchronized(this) {
             if (updateCheckRunning) {
                 // 已有检查在跑（多半是打开应用时的自动检查）：手动点击并到那次上，
@@ -2374,8 +2853,8 @@ class MainActivity : Activity() {
             }
             updateCheckRunning = true
             updateCheckManual = !auto
+            updateCheckCancelled = false
         }
-        prefs.edit().putLong("update_checked_at", now).apply()
         if (!auto) showUpdateSpinner()
         Thread {
             var latest: String? = null
@@ -2389,7 +2868,22 @@ class MainActivity : Activity() {
                 conn.readTimeout = 8000
                 conn.setRequestProperty("User-Agent", "MiaoXiangKuaiLian-Android")
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
-                val text = conn.inputStream.bufferedReader().readText()
+                // 限长 + 总截止：慢速滴流的响应不许无限挂（readTimeout 只管单次读）
+                val deadline = System.currentTimeMillis() + 20_000L
+                val text = conn.inputStream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        if (updateCheckCancelled || System.currentTimeMillis() > deadline) {
+                            throw java.io.IOException("cancelled or deadline")
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        if (out.size() > 1024 * 1024) throw java.io.IOException("too large")
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
                 val json = org.json.JSONObject(text)
                 latest = json.optString("tag_name").trim().removePrefix("v").removePrefix("V")
                 notes = json.optString("body")
@@ -2402,6 +2896,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 synchronized(this) { updateCheckRunning = false }
                 dismissUpdateSpinner()
+                if (updateCheckCancelled) return@runOnUiThread
                 val manual = updateCheckManual
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (lat.isNullOrBlank()) {
@@ -2444,5 +2939,16 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    /** 线程安全 toast：后台线程直接 Toast 会因无 Looper 抛异常闪退
+     *  （v2.12 导出日志闪退根因），统一切回主线程并守卫 Activity 存活。 */
+    private fun toast(s: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { toast(s) }
+            return
+        }
+        if (!uiAlive()) return
+        try {
+            Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {}
+    }
 }

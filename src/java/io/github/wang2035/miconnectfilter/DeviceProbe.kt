@@ -6,10 +6,11 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import java.util.IdentityHashMap
 
 /**
- * 从 Intent / Notification / 方法参数里提取设备画像（运行在 connectionshare 进程内）。
+ * 从 Intent / Notification / 方法参数里提取设备画像（运行在目标进程内）。
  *
  * 提取策略（深度受限、防循环）：
  *  - BluetoothDevice 对象：直接取 address / name / bondState（最可靠）
@@ -17,8 +18,8 @@ import java.util.IdentityHashMap
  *  - Bundle / Intent extras：递归展开
  *  - 其它 Parcelable：只收其 toString 文本，不反射私有字段，避免破坏系统进程稳定性
  *
- * 配对判定：拿到 MAC 后用 BluetoothAdapter 的配对表复核——
- * 已配对设备无论弹窗形态一律放行，这是保住开盖动画/降噪卡片/跨设备流转的根。
+ * 配对判定：拿到 MAC 后用 BluetoothAdapter 的配对表复核（30 秒缓存快照）；
+ * 严格白名单下已配对但不在名单的小米耳机弹窗仍拦，非弹窗的已配对流程放行。
  */
 object DeviceProbe {
 
@@ -35,17 +36,24 @@ object DeviceProbe {
 
     class Acc {
         val macs = LinkedHashSet<String>()
+        val macCandidates = LinkedHashSet<String>()
         val texts = StringBuilder()
         var deviceName: String? = null
         var bondState: Int? = null
         var sawXiaomiVendor: Boolean = false
+        // 第一个 BluetoothDevice 对象的字段同源保存：Intent 里混多台设备时，
+        // MAC/名字/配对状态必须来自同一台，不许跨设备拼凑判定
+        var devMac: String? = null
+        var devName: String? = null
+        var devBondState: Int? = null
 
         fun addText(s: String?) {
             if (s.isNullOrEmpty()) return
             if (texts.length < 8192) texts.append(s).append('\n')
             for (m in MacUtil.extractMacs(s)) macs.add(m)
-            // 小米 BLE 厂商 ID 0x038F，广播/附加信息里常以 8F03 / 038F 出现
-            if (s.contains("038F", true) || s.contains("8F03", true)) sawXiaomiVendor = true
+            for (m in MacUtil.extractMacCandidates(s)) macCandidates.add(m)
+            // 小米厂商 ID 0x038F 只认结构化字段（扫描记录 MSD key / 厂商数据
+            // 字节），不认文本子串：任意文本里出现 038F 字样不算小米耳机
         }
     }
 
@@ -54,9 +62,20 @@ object DeviceProbe {
         try {
             when (value) {
                 is BluetoothDevice -> {
-                    try { MacUtil.normalize(value.address)?.let { acc.macs.add(it) } } catch (_: Throwable) {}
-                    try { value.name?.let { if (acc.deviceName == null) acc.deviceName = it; acc.addText(it) } } catch (_: Throwable) {}
-                    try { acc.bondState = value.bondState } catch (_: Throwable) {}
+                    val mac = try { MacUtil.normalize(value.address) } catch (_: Throwable) { null }
+                    val name = try { value.name } catch (_: Throwable) { null }
+                    val bond = try { value.bondState } catch (_: Throwable) { null }
+                    if (mac != null) acc.macs.add(mac)
+                    if (name != null) {
+                        if (acc.deviceName == null) acc.deviceName = name
+                        acc.addText(name)
+                    }
+                    if (bond != null) acc.bondState = bond
+                    if (acc.devMac == null && mac != null) {
+                        acc.devMac = mac
+                        acc.devName = name
+                        acc.devBondState = bond
+                    }
                 }
                 is CharSequence -> acc.addText(value.toString())
                 is Intent -> {
@@ -89,6 +108,29 @@ object DeviceProbe {
                             acc.sawXiaomiVendor = true; break
                         }
                     }
+                    // 广播/厂商数据里常嵌经典地址（正序或逆序 6 字节）：与配对表
+                    // 对上才采信，认出「BLE 广播地址背后的自家耳机」
+                    val bondedMacs = bondedSnapshot()?.first
+                    if (!bondedMacs.isNullOrEmpty() && value.size >= 6) {
+                        for (bm in bondedMacs) {
+                            val bytes = bm.split(':').mapNotNull {
+                                it.toIntOrNull(16)?.toByte()
+                            }
+                            if (bytes.size != 6) continue
+                            for (rev in listOf(false, true)) {
+                                val pat = if (rev) bytes.reversed() else bytes
+                                var i = 0
+                                while (i + 6 <= value.size) {
+                                    var ok = true
+                                    for (j in 0 until 6) {
+                                        if (value[i + j] != pat[j]) { ok = false; break }
+                                    }
+                                    if (ok) { acc.macs.add(bm); break }
+                                    i++
+                                }
+                            }
+                        }
+                    }
                 }
                 is Number, is Boolean -> Unit
                 else -> acc.addText(value.toString())
@@ -96,21 +138,60 @@ object DeviceProbe {
         } catch (_: Throwable) {}
     }
 
-    /** 系统配对表里的全部设备名（小写），供只有名字、没有 MAC 的场景（悬浮窗文字）复核。 */
-    fun bondedNames(): Set<String>? {
-        return try {
-            val adapter = BluetoothAdapter.getDefaultAdapter() ?: return null
-            val bonded = adapter.bondedDevices ?: return null
-            bonded.mapNotNull { dev ->
-                try {
-                    val alias = if (android.os.Build.VERSION.SDK_INT >= 30) dev.alias else null
-                    (alias ?: dev.name)?.lowercase()
-                } catch (_: Throwable) { null }
-            }.toSet()
-        } catch (_: Throwable) {
-            null
+    // 配对表缓存：扫描回调里逐条走 binder 查 bondedDevices 全表太贵（设备互联
+    // 扫描密集时是持续功耗/延迟），30 秒内复用同一份快照（MAC 集合 + 名字集合）。
+    // 查不到（适配器不可用/异常）返回 null 且不更新缓存，保持原有 null 语义。
+    private const val BONDED_TTL_MS = 30_000L
+    private val bondedLock = Any()
+    @Volatile private var bondedCacheAtMs = 0L
+    @Volatile private var bondedMacsCache: Set<String>? = null
+    @Volatile private var bondedNamesCache: Set<String>? = null
+
+    /** 配对快照 (MAC 集合, 名字集合)；30 秒内用缓存，过期同步刷新；查不到返回 null。 */
+    private fun bondedSnapshot(): Pair<Set<String>, Set<String>>? {
+        val now = SystemClock.elapsedRealtime()
+        val macs = bondedMacsCache
+        val names = bondedNamesCache
+        if (macs != null && names != null && now - bondedCacheAtMs < BONDED_TTL_MS) {
+            return macs to names
+        }
+        synchronized(bondedLock) {
+            val now2 = SystemClock.elapsedRealtime()
+            val m2 = bondedMacsCache
+            val n2 = bondedNamesCache
+            if (m2 != null && n2 != null && now2 - bondedCacheAtMs < BONDED_TTL_MS) {
+                return m2 to n2
+            }
+            // 刷新失败回退旧快照：旧版直接返回 null，判定侧把新配对耳机当
+            // 未配对拦（配对后 30 秒内弹窗被误拦就是这么来的）
+            val stale = if (m2 != null && n2 != null) m2 to n2 else null
+            return try {
+                val adapter = BluetoothAdapter.getDefaultAdapter() ?: return stale
+                val bonded = adapter.bondedDevices ?: return stale
+                val newMacs = HashSet<String>()
+                val newNames = HashSet<String>()
+                for (dev in bonded) {
+                    try { MacUtil.normalize(dev.address)?.let { newMacs.add(it) } } catch (_: Throwable) {}
+                    try {
+                        // 别名与原名都入集：弹窗可能显示原广播名，只存别名会认不出自家耳机
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            dev.alias?.lowercase()?.let { newNames.add(it) }
+                        }
+                        dev.name?.lowercase()?.let { newNames.add(it) }
+                    } catch (_: Throwable) {}
+                }
+                bondedMacsCache = newMacs
+                bondedNamesCache = newNames
+                bondedCacheAtMs = now2
+                newMacs to newNames
+            } catch (_: Throwable) {
+                stale
+            }
         }
     }
+
+    /** 系统配对表里的全部设备名（小写），供只有名字、没有 MAC 的场景（悬浮窗文字）复核。 */
+    fun bondedNames(): Set<String>? = bondedSnapshot()?.second
 
     /** 按名字查配对表：true=同名设备已配对；false=配对表可查且无此名；null=查不了。 */
     fun resolveBondedByName(name: String?): Boolean? {
@@ -127,7 +208,10 @@ object DeviceProbe {
     fun fromTexts(texts: List<String>): Probe {
         val acc = Acc()
         for (t in texts) acc.addText(t)
+        // 粘连候选与配对表对上才采信为 MAC（白名单校验在判定层做）
+        val bondedMacs = bondedSnapshot()?.first
         val mac = acc.macs.firstOrNull()
+            ?: acc.macCandidates.firstOrNull { bondedMacs?.contains(it) == true }
         // 设备名：文字里第一条能被识别为小米耳机的，或最长的一条候选
         val name = texts.firstOrNull { FilterCore.isXiaomiEarbudName(it) }
             ?: acc.deviceName
@@ -142,18 +226,22 @@ object DeviceProbe {
             xiaomiEarbud = xiaomi,
             popupContext = true,
             strongDiscovery = bonded == false,
+            macCandidates = acc.macCandidates.toList(),
+            allMacs = acc.macs.toList(),
         )
     }
 
-    /** 查系统配对表：true=已配对；false=适配器可用且不在配对表、也不是 BOND_BONDED；null=查不了。 */
+    /** 查系统配对表：true=已配对；false=配对表可查且不在表里；null=查不了。走 30 秒缓存快照。 */
     fun resolveBonded(mac: String?): Boolean? {
         if (mac == null) return null
+        val snap = bondedSnapshot()
+        if (snap != null) return snap.first.contains(mac)
+        // 配对表查不到：退回单设备 bondState 复核，确认已配对才 true，其余保持 null
         return try {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return null
             val remote = try { adapter.getRemoteDevice(mac) } catch (_: Throwable) { null }
-            if (remote != null && remote.bondState == BluetoothDevice.BOND_BONDED) return true
-            val bonded = adapter.bondedDevices ?: return null
-            if (bonded.any { MacUtil.normalize(it.address) == mac }) true else false
+                ?: return null
+            if (remote.bondState == BluetoothDevice.BOND_BONDED) true else null
         } catch (_: Throwable) {
             null
         }
@@ -208,16 +296,21 @@ object DeviceProbe {
     private fun buildProbe(acc: Acc, sitePopup: Boolean): Probe {
         val text = acc.texts.toString()
         val lower = text.lowercase()
-        val mac = acc.macs.firstOrNull()
+        // 有结构化设备对象时 MAC/名字/配对状态同源取它，不与文本里的其它设备拼凑。
+        // 无结构化对象且严格提取不到时，粘连候选与配对表对上才采信。
+        val bondedMacs = if (acc.devMac == null && acc.macs.isEmpty()) bondedSnapshot()?.first else null
+        val mac = acc.devMac ?: acc.macs.firstOrNull()
+            ?: acc.macCandidates.firstOrNull { bondedMacs?.contains(it) == true }
+        val bondState = if (acc.devMac != null) acc.devBondState else acc.bondState
         val bonded: Boolean? = when {
-            acc.bondState == BluetoothDevice.BOND_BONDED -> true
-            acc.bondState == BluetoothDevice.BOND_NONE || acc.bondState == BluetoothDevice.BOND_BONDING ->
+            bondState == BluetoothDevice.BOND_BONDED -> true
+            bondState == BluetoothDevice.BOND_NONE || bondState == BluetoothDevice.BOND_BONDING ->
                 resolveBonded(mac) ?: false
             else -> resolveBonded(mac)
         }
         val popup = sitePopup || POPUP_MARKERS.any { lower.contains(it) }
         var strong = DISCOVERY_MARKERS.any { lower.contains(it) } &&
-            (acc.bondState == BluetoothDevice.BOND_NONE)
+            (bondState == BluetoothDevice.BOND_NONE)
         // 纯文字的发现提示（通知/弹窗里只有“发现 Redmi Buds，点击连接”这类文案、没有 MAC）：
         //带发现语义且没有“已连接”时，也算强发现信号；已连接类文案不拦。
         if (!strong && popup) {
@@ -232,10 +325,12 @@ object DeviceProbe {
         return Probe(
             mac = mac,
             bonded = bonded,
-            deviceName = acc.deviceName,
+            deviceName = if (acc.devMac != null) acc.devName ?: acc.deviceName else acc.deviceName,
             xiaomiEarbud = xiaomi,
             popupContext = popup,
             strongDiscovery = strong,
+            macCandidates = acc.macCandidates.toList(),
+            allMacs = acc.macs.toList(),
         )
     }
 }

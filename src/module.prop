@@ -1,5 +1,5 @@
-name=MiConnectFilter
+name=妙享快连
 author=miconnect
-description=小米耳机妙享连接弹窗白名单过滤：只放行白名单耳机，支持弹窗背景与断联电量显示
+description=小米耳机弹窗白名单过滤，支持弹窗背景与断联电量显示（通知栏、融合中心、耳机 app、设置页）
 minApiVersion=101
 targetApiVersion=102

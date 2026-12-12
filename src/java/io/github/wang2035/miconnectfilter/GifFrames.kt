@@ -115,16 +115,35 @@ object GifDecoder {
     }
 
     /**
-     * 解码全部帧（合成后的整幅画面）。maxFrames 截断过长动图；
-     * maxDim 对整幅做整数倍最近邻缩小，控制内存。
+     * 解码帧（合成后的整幅画面），边解边按总像素预算抽稀，不先全量保留再抽：
+     * 先扫结构数帧数，算出抽稀步长，解码时只保留每 stride 帧、被抽帧的
+     * 时长并入前一保留帧（总时长不变）。旧版先留满 120 帧再 thinFrames，
+     * 最坏 120 帧全尺寸像素 + 转 Bitmap 再复制一份，峰值超 1GB 且发生在
+     * 蓝牙等宿主进程。maxDim 对整幅做整数倍最近邻缩小。
+     * 画布/单帧尺寸都有硬边界，畸形文件申请不到 GB 级分配。
      */
-    fun decode(bytes: ByteArray, maxFrames: Int = 120, maxDim: Int = 1080): List<GifFrame> {
+    fun decode(
+        bytes: ByteArray,
+        maxFrames: Int = 120,
+        maxDim: Int = 1080,
+        maxTotalPx: Long = 24_000_000L,
+    ): List<GifFrame> {
         if (!isGif(bytes)) return emptyList()
         val r = Reader(bytes)
         r.pos = 6
         val w = r.u16()
         val h = r.u16()
         if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return emptyList()
+        if (w.toLong() * h.toLong() > 8_000_000L) return emptyList()
+        // 抽稀步长：按缩放后单帧像素 × 帧数估总像素，超预算就隔帧保留
+        val framePx = scaledDim(w, maxDim, w, h).toLong() * scaledDim(h, maxDim, w, h)
+        val totalFrames = scanInfo(bytes).first.coerceAtLeast(1)
+        var stride = 1
+        while (stride < totalFrames &&
+            framePx * ((totalFrames + stride - 1) / stride) > maxTotalPx
+        ) stride++
+        // 帧数上限同样靠步长满足，不截断总时长
+        while (stride < totalFrames && (totalFrames + stride - 1) / stride > maxFrames) stride++
         val packed = r.u8()
         r.u8() // 背景色索引（画布用透明底，不需要）
         r.u8() // 宽高比
@@ -134,6 +153,8 @@ object GifDecoder {
         var gce = Gce()
         var snapshot: IntArray? = null
         val frames = ArrayList<GifFrame>()
+        var frameIndex = 0
+        var carryDelay = 0
 
         while (r.pos < bytes.size) {
             when (r.u8()) {
@@ -160,7 +181,9 @@ object GifDecoder {
                     val pk = r.u8()
                     val lct = if (pk and 0x80 != 0) r.colorTable(1 shl ((pk and 0x07) + 1)) else null
                     val table = lct ?: gct
-                    if (table == null || fw <= 0 || fh <= 0) {
+                    if (table == null || fw <= 0 || fh <= 0 || fw > 4096 || fh > 4096 ||
+                        fw.toLong() * fh.toLong() > 8_000_000L
+                    ) {
                         // 没有颜色表无法解这一帧，跳过数据
                         r.u8()
                         r.skipSubBlocks()
@@ -203,7 +226,19 @@ object GifDecoder {
                         }
                     }
                     val delay = if (gce.delayMs < 10) 100 else gce.delayMs
-                    frames.add(GifFrame(scaleDown(canvas.copyOf(), w, h, maxDim), scaledDim(w, maxDim, w, h), scaledDim(h, maxDim, w, h), delay))
+                    if (frameIndex % stride == 0) {
+                        frames.add(
+                            GifFrame(
+                                scaleDown(canvas.copyOf(), w, h, maxDim),
+                                scaledDim(w, maxDim, w, h), scaledDim(h, maxDim, w, h),
+                                delay + carryDelay,
+                            ),
+                        )
+                        carryDelay = 0
+                    } else {
+                        carryDelay += delay
+                    }
+                    frameIndex++
                     when (gce.disposal) {
                         2 -> {
                             for (yy in fy until minOf(h, fy + fh)) {
@@ -217,7 +252,6 @@ object GifDecoder {
                         3 -> snapshot?.copyInto(canvas)
                     }
                     gce = Gce()
-                    if (frames.size >= maxFrames) return finish(frames)
                 }
                 else -> return finish(frames)
             }
@@ -226,6 +260,7 @@ object GifDecoder {
     }
 
     private fun finish(frames: List<GifFrame>): List<GifFrame> = frames
+    // 注：thinFrames 保留作兼容（旧调用已改走 decode 的预算抽稀）
 
     private fun scaledDim(dim: Int, maxDim: Int, w: Int, h: Int): Int {
         val m = maxOf(w, h)

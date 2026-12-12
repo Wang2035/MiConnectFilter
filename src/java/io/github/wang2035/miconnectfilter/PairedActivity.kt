@@ -43,12 +43,14 @@ class PairedActivity : Activity() {
         titleC = if (dark) "#F5F5F5" else "#1A1A1A"
         subC = if (dark) "#98989F" else "#8E8E93"
         window.statusBarColor = Color.parseColor(bg)
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        window.navigationBarColor = Color.parseColor(bg)
+        // insetsController 必须 setContentView 之后再取：decor 还没建时
+        // PhoneWindow.getInsetsController 内部直接 NPE，?. 也救不了
+        // （v2.2 引入、点「添加设备」闪退实锤，khleak v1.2 同款老毛病）
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), statusBarHeight() + dp(14), dp(16), dp(20))
+            setPadding(dp(16), dp(14), dp(16), dp(20))
             setBackgroundColor(Color.parseColor(bg))
         }
         root.addView(TextView(this).apply {
@@ -78,8 +80,20 @@ class PairedActivity : Activity() {
         root.addView(cardView)
         setContentView(ScrollView(this).apply {
             setBackgroundColor(Color.parseColor(bg))
+            // 状态栏避让落在 ScrollView 本身，滚动后内容不钻状态栏
+            setPadding(0, statusBarHeight(), 0, 0)
             addView(root)
         })
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+        } catch (_: Throwable) {}
 
         if (Build.VERSION.SDK_INT >= 31 &&
             checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != PackageManager.PERMISSION_GRANTED
@@ -100,24 +114,37 @@ class PairedActivity : Activity() {
     }
 
     private fun loadDevices() {
+        // 点击/进入立刻给反馈，bondedDevices 是 binder IPC、逐台读别名
+        // 也走 IPC，全部后台跑完再填列表（v2.12 点击审计）
         listBox.removeAllViews()
-        val devices: List<BluetoothDevice> = try {
-            BluetoothAdapter.getDefaultAdapter()?.bondedDevices?.toList() ?: emptyList()
-        } catch (_: Throwable) {
-            emptyList()
-        }
-        if (devices.isEmpty()) {
+        listBox.addView(hint("正在读取已配对设备…"))
+        Thread {
+            val devices: List<BluetoothDevice> = try {
+                BluetoothAdapter.getDefaultAdapter()?.bondedDevices?.toList() ?: emptyList()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val entries = devices.mapNotNull { dev ->
+                val name = try { DeviceNames.displayName(dev) } catch (_: Throwable) { null }
+                val mac = MacUtil.normalize(try { dev.address } catch (_: Throwable) { null }) ?: return@mapNotNull null
+                PairedEntry(name, mac)
+            }.sortedBy { it.name ?: it.mac }
+            val whitelist = try {
+                ConfSync.readWhitelist(ConfSync.prefs(this)).map { it.first }.toSet()
+            } catch (_: Throwable) { emptySet() }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                renderDevices(entries, whitelist)
+            }
+        }.start()
+    }
+
+    private fun renderDevices(entries: List<PairedEntry>, whitelist: Set<String>) {
+        listBox.removeAllViews()
+        if (entries.isEmpty()) {
             listBox.addView(hint("没有读到已配对设备（蓝牙没开，或没有配对记录）。"))
             return
         }
-        val entries = devices.mapNotNull { dev ->
-            val name = try { DeviceNames.displayName(dev) } catch (_: Throwable) { null }
-            val mac = MacUtil.normalize(try { dev.address } catch (_: Throwable) { null }) ?: return@mapNotNull null
-            PairedEntry(name, mac)
-        }.sortedBy { it.name ?: it.mac }
-        val whitelist = try {
-            ConfSync.readWhitelist(ConfSync.prefs(this)).map { it.first }.toSet()
-        } catch (_: Throwable) { emptySet() }
         val accentC = "#3482FF"
         val greenC = if (dark) "#30D158" else "#34C759"
         val orangeC = if (dark) "#FF9F0A" else "#FF9500"
@@ -206,5 +233,15 @@ class PairedActivity : Activity() {
         setPadding(0, dp(10), 0, dp(10))
     }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    /** 线程安全 toast（同 MainActivity，防后台线程无 Looper 闪退）。 */
+    private fun toast(s: String) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread { toast(s) }
+            return
+        }
+        if (isFinishing || isDestroyed) return
+        try {
+            Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {}
+    }
 }

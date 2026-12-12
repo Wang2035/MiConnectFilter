@@ -44,6 +44,30 @@ object MiuixUi {
 
     private fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
 
+    /** 已弹出对话框的句柄：后台活干完后回填正文、改主按钮可用状态与动作，
+     *  让「点击立刻弹框、重活后台跑」成为可能（v2.12 重启/日志按钮提速）。 */
+    class DialogHandle internal constructor(
+        val dialog: Dialog,
+        private val messageView: TextView?,
+        private val positiveView: TextView?,
+    ) {
+        /** 主按钮动作可后置替换（名单刷新完再绑定最终名单）。 */
+        @Volatile var positiveAction: (() -> Unit)? = null
+        @Volatile var positiveEnabled: Boolean = true
+            private set
+
+        fun setMessage(text: String) {
+            try { messageView?.text = text } catch (_: Throwable) {}
+        }
+
+        fun setPositiveEnabled(enabled: Boolean) {
+            positiveEnabled = enabled
+            try { positiveView?.alpha = if (enabled) 1f else 0.35f } catch (_: Throwable) {}
+        }
+
+        val isShowing: Boolean get() = dialog.isShowing
+    }
+
     fun showDialog(
         activity: Activity,
         title: String,
@@ -55,8 +79,30 @@ object MiuixUi {
         onNegative: (() -> Unit)? = null,
         extraText: String? = null,
         onExtra: (() -> Unit)? = null,
+        extra2Text: String? = null,
+        onExtra2: (() -> Unit)? = null,
         scrollMessage: Boolean = false,
-    ): Dialog {
+    ): Dialog = showDialogHandle(
+        activity, title, message, content, positiveText, onPositive,
+        negativeText, onNegative, extraText, onExtra, extra2Text, onExtra2,
+        scrollMessage,
+    ).dialog
+
+    fun showDialogHandle(
+        activity: Activity,
+        title: String,
+        message: String? = null,
+        content: View? = null,
+        positiveText: String? = "好",
+        onPositive: (() -> Unit)? = null,
+        negativeText: String? = null,
+        onNegative: (() -> Unit)? = null,
+        extraText: String? = null,
+        onExtra: (() -> Unit)? = null,
+        extra2Text: String? = null,
+        onExtra2: (() -> Unit)? = null,
+        scrollMessage: Boolean = false,
+    ): DialogHandle {
         val t = theme(activity)
         val accent = "#3482FF"
         val dialog = Dialog(activity)
@@ -76,6 +122,7 @@ object MiuixUi {
             setTextColor(Color.parseColor(t.titleC))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
+        var handleMsgView: TextView? = null
         if (!message.isNullOrBlank()) {
             val msgView = TextView(activity).apply {
                 text = message
@@ -97,6 +144,7 @@ object MiuixUi {
             } else {
                 root.addView(msgView)
             }
+            handleMsgView = msgView
         }
         if (content != null) root.addView(content)
 
@@ -105,6 +153,20 @@ object MiuixUi {
             gravity = Gravity.END
             setPadding(0, dp(activity, 14), 0, 0)
         }
+        if (extra2Text != null) {
+            btnRow.addView(TextView(activity).apply {
+                text = extra2Text
+                textSize = 15f
+                setTextColor(Color.parseColor(t.subC))
+                setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8))
+                setOnClickListener {
+                    try { dialog.dismiss() } catch (_: Throwable) {}
+                    try { onExtra2?.invoke() } catch (t: Throwable) {
+                        CrashLog.recordNonFatal(activity, "dialog/extra2", t)
+                    }
+                }
+            })
+        }
         if (extraText != null) {
             btnRow.addView(TextView(activity).apply {
                 text = extraText
@@ -112,8 +174,10 @@ object MiuixUi {
                 setTextColor(Color.parseColor(t.subC))
                 setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8))
                 setOnClickListener {
-                    dialog.dismiss()
-                    onExtra?.invoke()
+                    try { dialog.dismiss() } catch (_: Throwable) {}
+                    try { onExtra?.invoke() } catch (t: Throwable) {
+                        CrashLog.recordNonFatal(activity, "dialog/extra", t)
+                    }
                 }
             })
         }
@@ -124,23 +188,24 @@ object MiuixUi {
                 setTextColor(Color.parseColor(t.subC))
                 setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8))
                 setOnClickListener {
-                    dialog.dismiss()
-                    onNegative?.invoke()
+                    try { dialog.dismiss() } catch (_: Throwable) {}
+                    try { onNegative?.invoke() } catch (t: Throwable) {
+                        CrashLog.recordNonFatal(activity, "dialog/negative", t)
+                    }
                 }
             })
         }
+        var handlePositiveView: TextView? = null
         if (positiveText != null) {
-            btnRow.addView(TextView(activity).apply {
+            val posView = TextView(activity).apply {
                 text = positiveText
                 textSize = 15f
                 setTextColor(Color.parseColor(accent))
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 6), dp(activity, 8))
-                setOnClickListener {
-                    dialog.dismiss()
-                    onPositive?.invoke()
-                }
-            })
+            }
+            handlePositiveView = posView
+            btnRow.addView(posView)
         }
         root.addView(btnRow)
 
@@ -149,8 +214,23 @@ object MiuixUi {
             activity.resources.displayMetrics.widthPixels - dp(activity, 56),
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
-        dialog.show()
-        return dialog
+        val handle = DialogHandle(dialog, handleMsgView, handlePositiveView)
+        handle.positiveAction = onPositive
+        handlePositiveView?.setOnClickListener {
+            if (!handle.positiveEnabled) return@setOnClickListener
+            try { dialog.dismiss() } catch (_: Throwable) {}
+            try { handle.positiveAction?.invoke() } catch (t: Throwable) {
+                CrashLog.recordNonFatal(activity, "dialog/positive", t)
+            }
+        }
+        // Activity 已 finishing/destroyed 时 show 抛 BadTokenException，
+        // 捕获留痕不闪退（调用方靠 handle.isShowing 判断是否真弹出来）
+        try {
+            if (!activity.isFinishing && !activity.isDestroyed) dialog.show()
+        } catch (t: Throwable) {
+            CrashLog.recordNonFatal(activity, "dialog/show", t)
+        }
+        return handle
     }
 
     /** 对话框里的输入框（灰底圆角，与设置页 chip 同色）。 */

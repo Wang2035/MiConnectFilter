@@ -5,5 +5,7 @@
         <item>com.xiaomi.bluetooth</item>
         <item>com.android.bluetooth</item>
         <item>com.xiaomi.mi_connect_service</item>
+        <item>com.mi.earphone</item>
+        <item>com.android.settings</item>
     </string-array>
 </resources>
