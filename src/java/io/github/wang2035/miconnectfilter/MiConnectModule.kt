@@ -73,11 +73,16 @@ class MiConnectModule : XposedModule() {
         private val LOG_FILE = File("/data/local/tmp/miconnectfilter.log")
     }
 
+    /** 本进程启动时刻：seen 会话边界（v2.33），缓存 conn3 早于它的是
+     *  上一进程的会话，不许继承 seen。 */
+    private val processStartMs = System.currentTimeMillis()
+
     @Volatile private var config: FilterConfig = FilterConfig()
 
     /** 广播通道收到的配置（进程内内存，不依赖文件/SELinux）；收到过就优先于文件。 */
     @Volatile private var busConfig: FilterConfig? = null
     @Volatile private var busRegistered = false
+    private val busLock = Any()
 
     /** 目标进程的 Application 上下文与身份，供私有缓存与日志标注。 */
     @Volatile private var appContext: Context? = null
@@ -92,6 +97,7 @@ class MiConnectModule : XposedModule() {
     /** 事件采集去重：同 site+设备+判定 5 秒内只记一条，防扫描回调刷屏。 */
     private val lastEvent = ConcurrentHashMap<String, Long>()
     @Volatile private var lastRead = 0L
+    @Volatile private var lastConfStamp = ""
     @Volatile private var hooked = false
 
     /** 最近 2 分钟内在本进程出现过的设备（来自广播/Intent/通知），供悬浮窗层按名字找回 MAC。 */
@@ -112,7 +118,7 @@ class MiConnectModule : XposedModule() {
     // 拉不到/解码失败一律静默放弃，绝不影响弹窗本身。
 
     private val bgLock = Any()
-    private val bgCache = HashMap<String, ByteArray>()
+    private val bgCache = LinkedHashMap<String, ByteArray>()
     private val bgCacheVer = HashMap<String, Long>()
     private val bgMissing = HashSet<String>()
     private val bgMissingAt = HashMap<String, Long>()
@@ -125,7 +131,7 @@ class MiConnectModule : XposedModule() {
         try {
             val byteSizes = LinkedHashMap<String, Long>()
             for ((k, v) in bgCache) byteSizes[k] = v.size.toLong()
-            for (k in BgBudget.evictKeys(byteSizes, 160L * 1024 * 1024, keepKey)) {
+            for (k in BgBudget.evictKeys(byteSizes, 128L * 1024 * 1024, keepKey)) {
                 bgCache.remove(k)
             }
             val gifPx = LinkedHashMap<String, Long>()
@@ -137,10 +143,22 @@ class MiConnectModule : XposedModule() {
                 bgGifFrames.remove(k)
                 bgGifDelays.remove(k)
             }
+            // poster 按像素封顶（4 张 2048 方图可达 67MB）+ 只保 exact 版本
+            val posterPx = LinkedHashMap<String, Long>()
+            for ((k, v) in bgVideoPoster) posterPx[k] = v.width.toLong() * v.height
+            val keepPoster = posterPx.keys.lastOrNull { it.startsWith("$keepKey:") } ?: ""
+            for (k in BgBudget.evictKeys(posterPx, 8_000_000L, keepPoster)) {
+                bgVideoPoster.remove(k)
+            }
             while (bgVideoPoster.size > 4) {
-                val eldest = bgVideoPoster.keys.firstOrNull { !it.startsWith("$keepKey:") }
-                    ?: break
+                val eldest = bgVideoPoster.keys.firstOrNull { it != keepPoster } ?: break
                 bgVideoPoster.remove(eldest)
+            }
+            val staticPx = LinkedHashMap<String, Long>()
+            for ((k, v) in bgStaticBitmaps) staticPx[k] = v.width.toLong() * v.height
+            val keepStatic = staticPx.keys.lastOrNull { it.startsWith("$keepKey:") } ?: ""
+            for (k in BgBudget.evictKeys(staticPx, 12_000_000L, keepStatic)) {
+                bgStaticBitmaps.remove(k)
             }
         } catch (_: Throwable) {}
     }
@@ -154,10 +172,10 @@ class MiConnectModule : XposedModule() {
         bgMissing.remove(key)
         bgMissingAt.remove(key)
     }
-    private val bgInFlight = HashSet<String>()
+    private val bgInFlight = HashMap<String, Long>()
     /** GIF 帧缓存："key:ver" -> 帧位图/帧时长（拉取线程里解好，贴图时直接用）。 */
-    private val bgGifFrames = HashMap<String, List<android.graphics.Bitmap>>()
-    private val bgVideoPoster = HashMap<String, android.graphics.Bitmap>()
+    private val bgGifFrames = LinkedHashMap<String, List<android.graphics.Bitmap>>()
+    private val bgVideoPoster = LinkedHashMap<String, android.graphics.Bitmap>()
     private val bgGifDelays = HashMap<String, IntArray>()
     /** 视频帧包缓存："key:ver" -> 懒解码帧源（只存 JPEG 字节，画到哪帧解哪帧，省 CPU/内存）。 */
     private val bgLazyFrames = HashMap<String, LazyFrames>()
@@ -175,6 +193,64 @@ class MiConnectModule : XposedModule() {
         Collections.synchronizedMap(WeakHashMap())
     private val cardBgTokens: MutableMap<View, String> =
         Collections.synchronizedMap(WeakHashMap())
+    /** 每根当前贴图重试链代际：新链启动作废旧链，防多条链并行扫树/
+     *  重启背景抢主线程（v2.32，配置连发时曾叠出多条 15 秒重试链）。 */
+    private val bgDecorateGen: MutableMap<View, Int> =
+        Collections.synchronizedMap(WeakHashMap())
+    /** 配置到达触发重贴的节流（背景配置没变时）：开盖期间 conn3 更新
+     *  连发配置，每份都重贴+预热是动画卡顿主因之一（v2.32）。 */
+    private val lastConfigDecorateAt: MutableMap<View, Long> =
+        Collections.synchronizedMap(WeakHashMap())
+    /** 配置读-改-写锁：广播合并/reportTriple/reportConnState/refresh
+     *  在不同线程整表赋值，旧快照覆盖新 battery3/conn3（审计修正）。 */
+    private val configLock = Any()
+    /** 配置落盘 latest-wins 合并写：两路写者（广播/persistPrivateCache）
+     *  共用单写者，旧值不许后落盘回滚，tmp+rename 防交错截断。 */
+    private val confWritePending =
+        java.util.concurrent.atomic.AtomicReference<Pair<File, String>?>(null)
+    private val confWriteRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun scheduleConfWrite(file: File, rendered: String) {
+        confWritePending.set(file to rendered)
+        if (!confWriteRunning.compareAndSet(false, true)) return
+        Thread {
+            try {
+                while (true) {
+                    val job = confWritePending.getAndSet(null) ?: break
+                    try {
+                        val tmp = File(job.first.parentFile, job.first.name + ".tmp")
+                        tmp.writeText(job.second)
+                        if (!tmp.renameTo(job.first)) {
+                            job.first.writeText(job.second)
+                            try { tmp.delete() } catch (_: Throwable) {}
+                        }
+                    } catch (_: Throwable) {}
+                }
+            } finally {
+                confWriteRunning.set(false)
+                // 收尾窗口内又有新写：补跑一轮防丢
+                confWritePending.get()?.let { scheduleConfWrite(it.first, it.second) }
+            }
+        }.apply { isDaemon = true; name = "mcf-conf-write" }.start()
+    }
+
+    /** 背景拉取有界并发（审计修正）：旧版每 key 一条 Thread 全量下载
+     *  +解码，预热多 key 与播放抢 CPU。 */
+    private val bgFetchExec = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "mcf-bg-fetch").apply { isDaemon = true }
+    }
+    /** 静态图预解码缓存 key:ver（拉取线程解，贴图主线程只取）。 */
+    private val bgStaticBitmaps = LinkedHashMap<String, android.graphics.Bitmap>()
+    /** 等待拉取完成的弹窗根（多载体/多设备不互相覆盖）。 */
+    private val pendingBgRoots = ArrayList<Triple<WeakReference<View>, String?, List<String>>>()
+    @Volatile private var pendingBgCtx2: Context? = null
+    /** 背景清理串行执行器。 */
+    private val bgCleanupExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mcf-bg-cleanup").apply { isDaemon = true }
+    }
+    private val configDecorateHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var configDecorateTrailing: Runnable? = null
 
     private fun applyPopupBackground(activity: Activity, probe: Probe) {
         try {
@@ -243,13 +319,36 @@ class MiConnectModule : XposedModule() {
             lastBgMac = mac
             if (extraMacs.isNotEmpty()) lastBgExtraMacs = extraMacs
             val bgKeys = config.bgKeysFor(mac, extraMacs)
+            // 已贴好同 key/版本/选项且背景还在：只补 start 直接返回，
+            // 不重启重试链、不刷字体（审计修正，窗口层重复调用防抖）
+            val firstKey = bgKeys.firstOrNull()
+            if (firstKey != null) {
+                val ver0 = config.bgMap[firstKey] ?: 0L
+                val token0 = "$firstKey:$ver0:${config.bgOptFor(firstKey).render()}"
+                if (bgRootTokens[root] == token0) {
+                    val card0 = findCardIn(root)
+                    val bg0 = card0?.background as? ClippedBgDrawable
+                    if (bg0 != null) {
+                        bg0.startIfAnimated()
+                        return
+                    }
+                }
+            }
             val sel = when {
                 bgKeys.isEmpty() -> "none"
                 bgKeys[0] == FilterConfig.BG_ALL_KEY -> "all"
                 else -> "specific"
             }
-            log("BGDECIDE", null, "sel=$sel key=${bgKeys.firstOrNull() ?: "-"} mac=${mac ?: "-"} extra=${extraMacs.joinToString(",")} bgMap=${config.bgMap.keys.joinToString(",")} pkg=$targetPackage")
-            lg("bg decide sel=$sel key=${bgKeys.firstOrNull() ?: "-"} mac=${mac ?: "-"} extra=$extraMacs bgMap=${config.bgMap.keys}")
+            // 新贴图链作废同根旧重试链（v2.32，短路返回不递增）
+            val gen = synchronized(bgDecorateGen) {
+                val g = (bgDecorateGen[root] ?: 0) + 1
+                bgDecorateGen[root] = g
+                g
+            }
+            if (config.debug) {
+                log("BGDECIDE", null, "sel=$sel key=${bgKeys.firstOrNull() ?: "-"} mac=${mac ?: "-"} extra=${extraMacs.joinToString(",")} bgMap=${config.bgMap.keys.joinToString(",")} pkg=$targetPackage")
+                lg("bg decide sel=$sel key=${bgKeys.firstOrNull() ?: "-"} mac=${mac ?: "-"} extra=$extraMacs bgMap=${config.bgMap.keys}")
+            }
             // 候选按序尝试：专属图拉不到（已删/拉取失败）就回退「全部设备」图，
             // 不再像旧版那样卡在失效的专属 key 上、把 all 也挡死。
             for (key in bgKeys) {
@@ -274,14 +373,14 @@ class MiConnectModule : XposedModule() {
                 }
                 if (bundleReady) {
                     // 帧包走文件懒帧源：buildBgContent 优先取懒帧，bytes 只是占位
-                    decorateWithBytes(root, ByteArray(0), key, ver, 0)
+                    decorateWithBytes(root, ByteArray(0), key, ver, 0, gen)
                     return
                 }
                 val ready = synchronized(bgLock) {
                     if (bgCacheVer[key] == ver && key !in bgMissing) bgCache[key] else null
                 }
                 if (ready != null) {
-                    decorateWithBytes(root, ready, key, ver, 0)
+                    decorateWithBytes(root, ready, key, ver, 0, gen)
                     return
                 }
                 val knownMissing = synchronized(bgLock) {
@@ -306,6 +405,14 @@ class MiConnectModule : XposedModule() {
                 pendingBgMac = mac
                 pendingBgExtraMacs = extraMacs.ifEmpty { lastBgExtraMacs }
                 pendingBgCtx = appCtx
+                // 多根等待表（审计修正）：单槽 pending 会被后来的弹窗覆盖
+                synchronized(pendingBgRoots) {
+                    pendingBgRoots.removeAll { it.first.get() === root || it.first.get() == null }
+                    pendingBgRoots.add(
+                        Triple(WeakReference(root), mac, extraMacs.ifEmpty { lastBgExtraMacs }))
+                    while (pendingBgRoots.size > 4) pendingBgRoots.removeAt(0)
+                }
+                pendingBgCtx2 = appCtx
                 fetchBgBytes(appCtx, key, ver)
                 return
             }
@@ -328,17 +435,46 @@ class MiConnectModule : XposedModule() {
         } catch (_: Throwable) {}
     }
 
+    /** 拉取完成通知全部等待根并清空等待表。 */
+    private fun drainPendingBg() {
+        val roots = synchronized(pendingBgRoots) {
+            val copy = ArrayList(pendingBgRoots)
+            pendingBgRoots.clear()
+            copy
+        }
+        val c = pendingBgCtx2 ?: pendingBgCtx ?: return
+        for ((ref, mac, extra) in roots) {
+            val r = ref.get() ?: continue
+            try { decorateRoot(r, mac, c, extra) } catch (_: Throwable) {}
+        }
+        if (roots.isEmpty()) {
+            val r = pendingBgRoot?.get()
+            if (r != null) {
+                try { decorateRoot(r, pendingBgMac, c, pendingBgExtraMacs) } catch (_: Throwable) {}
+            }
+        }
+    }
+
     private fun fetchBgBytes(ctx: Context, key: String, version: Long) {
         synchronized(bgLock) {
-            if (!bgInFlight.add(key)) return
+            // inFlight 带版本（审计修正）：旧版拉取中换新版不许被吞
+            val cur = bgInFlight[key]
+            if (cur != null && cur >= version) return
+            bgInFlight[key] = version
         }
-        Thread {
+        bgFetchExec.execute {
             try {
                 // 本进程缓存里已有同版本帧包（进程重启后包还在）：直接解析，省掉整包重传
                 val permPre = java.io.File(ctx.cacheDir, "mcf_bg_${key}_$version.zip")
                 if (permPre.isFile && permPre.length() > 0L) {
                     val cached = try { parseBundleFile(permPre) } catch (_: Throwable) { null }
                     if (cached != null) {
+                        if (config.bgMap[key] != version) {
+                            // 拉取期间已换新版：旧版不装缓存不盖 bundleVer
+                            cached.close()
+                            drainPendingBg()
+                            return@execute
+                        }
                         synchronized(bgLock) {
                             val mapKey = "$key:$version"
                             bgLazyFrames[mapKey]?.close()
@@ -346,18 +482,16 @@ class MiConnectModule : XposedModule() {
                             bgBundleVer[key] = version
                             clearBgMissing(key)
                         }
-                        try { cached.prefetch(0) } catch (_: Throwable) {}
+                        try { if (!LazyFrames.anyPlaying()) cached.prefetch(0) } catch (_: Throwable) {}
                         lg("bg bundle from cache key=$key frames=${cached.size} pkg=$targetPackage")
                         log("BGFETCH", null, "bundle cached key=$key frames=${cached.size} pkg=$targetPackage")
-                        val root0 = pendingBgRoot?.get()
-                        val c0 = pendingBgCtx
-                        if (root0 != null && c0 != null) decorateRoot(root0, pendingBgMac, c0, pendingBgExtraMacs)
-                        return@Thread
+                        drainPendingBg()
+                        return@execute
                     }
                 }
                 // 流式下载到本进程缓存文件再分流：原画质帧包可达上百 MB，
                 // 整包读进内存会爆，超过上限还会被截断成坏包
-                val dlTmp = java.io.File(ctx.cacheDir, "mcf_bg_dl_$key.tmp")
+                val dlTmp = java.io.File(ctx.cacheDir, "mcf_bg_dl_${key}_$version.tmp")
                 var dlTotal = 0L
                 val head = ByteArray(8)
                 var headLen = 0
@@ -371,6 +505,17 @@ class MiConnectModule : XposedModule() {
                     -1L
                 }
                 var dlOk = false
+                if (expectedLen > 256L * 1024 * 1024) {
+                    // 已知超限直接判失败，不读满 256MB 再重下第二遍
+                    synchronized(bgLock) {
+                        if (config.bgMap[key] == version) {
+                            markBgMissing(key)
+                            bgCacheVer[key] = version
+                        }
+                    }
+                    drainPendingBg()
+                    return@execute
+                }
                 for (attempt in 0..1) {
                     dlTotal = 0L
                     headLen = 0
@@ -390,7 +535,9 @@ class MiConnectModule : XposedModule() {
                                     }
                                     out.write(buf, 0, n)
                                     dlTotal += n
-                                    if (dlTotal > 256L * 1024 * 1024) break
+                                    if (dlTotal > 256L * 1024 * 1024) {
+                                        throw java.io.IOException("bg too large")
+                                    }
                                 }
                             }
                             true
@@ -415,6 +562,12 @@ class MiConnectModule : XposedModule() {
                     val perm = java.io.File(ctx.cacheDir, "mcf_bg_${key}_$version.zip")
                     try { dlTmp.copyTo(perm, overwrite = true) } catch (_: Throwable) {}
                     val parsed = parseBundleFile(perm)
+                    if (config.bgMap[key] != version) {
+                        parsed?.close()
+                        try { dlTmp.delete() } catch (_: Throwable) {}
+                        drainPendingBg()
+                        return@execute
+                    }
                     synchronized(bgLock) {
                         val mapKey = "$key:$version"
                         val old = bgLazyFrames[mapKey]
@@ -430,7 +583,7 @@ class MiConnectModule : XposedModule() {
                             bgLazyFrames[mapKey] = parsed
                             bgBundleVer[key] = version
                             clearBgMissing(key)
-                            try { parsed.prefetch(0) } catch (_: Throwable) {}
+                            try { if (!LazyFrames.anyPlaying()) parsed.prefetch(0) } catch (_: Throwable) {}
                             log(
                                 "BGFETCH", null,
                                 "bundle ok key=$key frames=${parsed.size} bytes=$dlTotal pkg=$targetPackage",
@@ -459,6 +612,11 @@ class MiConnectModule : XposedModule() {
                         try { dlTmp.readBytes() } catch (_: Throwable) { null }
                     } else {
                         null
+                    }
+                    if (config.bgMap[key] != version) {
+                        try { dlTmp.delete() } catch (_: Throwable) {}
+                        drainPendingBg()
+                        return@execute
                     }
                     synchronized(bgLock) {
                         if (bytes != null && bytes.isNotEmpty()) {
@@ -547,13 +705,26 @@ class MiConnectModule : XposedModule() {
                         lg("bg gif decode failed key=$key: ${t.message}")
                     }
                 }
+                // 静态图在拉取线程预解码（审计修正）：贴图主线程不再解码，
+                // 重试轮次也不重解
+                if (bytes != null && bytes.size >= 4 &&
+                    ((bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) ||
+                        (bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()))
+                ) {
+                    try {
+                        decodeSampled(bytes)?.let { bmp ->
+                            synchronized(bgLock) {
+                                bgStaticBitmaps["$key:$version"] = bmp
+                                trimBgCachesLocked(key)
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
                 lg("bg fetched key=$key version=$version bytes=${bytes?.size ?: -1} pkg=$targetPackage")
                 if (bytes != null && bytes.isNotEmpty()) {
                     log("BGFETCH", null, "bytes ok key=$key bytes=${bytes.size} pkg=$targetPackage")
                 }
-                val root = pendingBgRoot?.get()
-                val c = pendingBgCtx
-                if (root != null && c != null) decorateRoot(root, pendingBgMac, c, pendingBgExtraMacs)
+                drainPendingBg()
             } catch (t: Throwable) {
                 synchronized(bgLock) {
                     bgCache.remove(key)
@@ -564,9 +735,9 @@ class MiConnectModule : XposedModule() {
                 log("BGFETCH", null, "failed2 key=$key ver=$version err=${t.message} pkg=$targetPackage")
                 log("BGFETCH", null, "failed key=$key ver=$version err=${t.message} pkg=$targetPackage")
             } finally {
-                synchronized(bgLock) { bgInFlight.remove(key) }
+                synchronized(bgLock) { if (bgInFlight[key] == version) bgInFlight.remove(key) }
             }
-        }.start()
+        }
     }
 
     /** 贴图内容：静态位图 / 系统动图（WebP 用）/ GIF 帧 / 视频懒帧 / 视频直放，五选一。 */
@@ -698,13 +869,20 @@ class MiConnectModule : XposedModule() {
                 null
             }
         }
-        // JPEG/PNG 静态图：采样解码，不走 ImageDecoder 全尺寸解码
+        // JPEG/PNG 静态图：优先拉取线程预解码缓存，主线程不解码
         if (bytes.size >= 4 &&
             ((bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) ||
                 (bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()))
         ) {
+            synchronized(bgLock) { bgStaticBitmaps["$key:$version"] }
+                ?.let { return BgContent(bitmap = it) }
             return try {
-                decodeSampled(bytes)?.let { BgContent(bitmap = it) }
+                decodeSampled(bytes)?.also { bmp ->
+                    synchronized(bgLock) {
+                        bgStaticBitmaps["$key:$version"] = bmp
+                        trimBgCachesLocked(key)
+                    }
+                }?.let { BgContent(bitmap = it) }
             } catch (_: Throwable) {
                 null
             }
@@ -748,19 +926,23 @@ class MiConnectModule : XposedModule() {
      * 把图片贴进窗口里的卡片。窗口刚建时尺寸还没量出来、内容可能还没塞完，
      * 所以带重试多试几次（0/200/400/800/1500/2500/4000ms，内容挂得晚也能赶上）。
      */
-    private fun decorateWithBytes(root: View, bytes: ByteArray, key: String, version: Long, attempt: Int) {
+    private fun decorateWithBytes(root: View, bytes: ByteArray, key: String, version: Long, attempt: Int, gen: Int) {
         root.post {
             try {
+                if (synchronized(bgDecorateGen) { bgDecorateGen[root] } != gen) {
+                    return@post // 已被更新的贴图链取代，旧链整条停掉
+                }
                 if (config.bgMap[key] != version) {
                     lg("bg skip version-mismatch key=$key want=$version have=${config.bgMap[key]} attempt=$attempt")
                     return@post
                 }
-                val token = "$key:$version"
+                val token = "$key:$version:${config.bgOptFor(key).render()}"
                 val curCard = findCardIn(root)
                 if (bgRootTokens[root] == token && curCard?.background is ClippedBgDrawable) {
-                    // 已贴好：重试轮次顺手把卡片背景里的动图再 start 一次，防首次启动时机不对
-                    restartCardBg(root)
-                    applyFontColorForRoot(root)
+                    // 已贴好：只补 start（播放中 startIfAnimated 不再预取打断，
+                    // v2.32）；字体色前几轮补刷防内容晚挂，之后不再扫树抢帧
+                    (curCard.background as? ClippedBgDrawable)?.startIfAnimated()
+                    if (attempt <= 2) applyFontColorForRoot(root)
                 } else {
                     // v2.23 竞态修复：系统弹窗动画/布局可能在贴图后把卡片
                     // background 重设回白底，旧逻辑只看 token 就不再重贴，
@@ -770,12 +952,12 @@ class MiConnectModule : XposedModule() {
                         curCard?.let { cardBgTokens.remove(it) }
                         lg("bg overwritten by system, reapply key=$key attempt=$attempt")
                     }
-                    val card = findCardIn(root)
+                    val card = curCard
                     if (card != null && cardBgTokens[card] == token &&
                         card.background is ClippedBgDrawable) {
                         // 同一张卡已经贴着同版本背景：只补 start，不重建（重建会从头播）
-                        restartCardBg(root)
-                        applyFontColorForRoot(root)
+                        (card.background as? ClippedBgDrawable)?.startIfAnimated()
+                        if (attempt <= 2) applyFontColorForRoot(root)
                     } else if (card != null) {
                         // v2.25：card token 命中但 background 已被系统换回白底
                         // （root token 未命中时走这条）同样清 token 重贴，
@@ -812,9 +994,10 @@ class MiConnectModule : XposedModule() {
                 }
             } catch (_: Throwable) {}
         }
-        if (attempt < 7) {
+        if (attempt < 7 &&
+            synchronized(bgDecorateGen) { bgDecorateGen[root] } == gen) {
             root.postDelayed(
-                { decorateWithBytes(root, bytes, key, version, attempt + 1) },
+                { decorateWithBytes(root, bytes, key, version, attempt + 1, gen) },
                 when (attempt) {
                     0 -> 200L
                     1 -> 400L
@@ -898,14 +1081,6 @@ class MiConnectModule : XposedModule() {
         }
     }
 
-    /** 已贴卡片背景里的动图再 start 一次（首次 start 时机不对会停在第一帧）。 */
-    private fun restartCardBg(root: View) {
-        try {
-            val card = findCardIn(root) ?: return
-            (card.background as? ClippedBgDrawable)?.startIfAnimated()
-        } catch (_: Throwable) {}
-    }
-
     /** 卡片圆角：优先读原背景 GradientDrawable 的逐角半径，其次视图轮廓，最后全 0（直角）。 */
     private fun cardRadii(card: View): FloatArray {
         try {
@@ -958,7 +1133,10 @@ class MiConnectModule : XposedModule() {
             val key = probe.mac ?: probe.deviceName?.lowercase() ?: return
             recent[key] = Recent(probe.mac, probe.deviceName, probe.bonded, System.currentTimeMillis())
             val now = System.currentTimeMillis()
-            recent.entries.removeIf { now - it.value.at > 120_000 }
+            if (recent.size > 64) {
+                recent.entries.removeIf { now - it.value.at > 120_000 }
+                if (recent.size > 64) recent.clear()
+            }
         } catch (_: Throwable) {}
     }
 
@@ -994,8 +1172,11 @@ class MiConnectModule : XposedModule() {
             ensureConfigBus()
             val cl = param.classLoader
             // 逐个安装各自兜底：一处抛错不许整串 hook 全不装（审计真问题 7）
+            val installCounts = LinkedHashMap<String, Int>()
             fun install(name: String, block: () -> Unit) {
+                val before = hookInstallTotal
                 try { block() } catch (t: Throwable) { lge("hook install failed: $name", t) }
+                installCounts[name] = hookInstallTotal - before
             }
             if (param.packageName == "com.xiaomi.bluetooth") {
                 install("saveLastBattery") { hookSaveLastBattery(cl) }
@@ -1052,7 +1233,10 @@ class MiConnectModule : XposedModule() {
                 // 通知/onCreate 是栈内部界面（配对弹窗误伤风险），其余三层同上撤掉
             }
             install("applicationOnCreate") { hookApplicationOnCreate(cl) }
-            lg("hooks installed in ${param.packageName} enabled=${config.enabled} whitelist=${config.whitelist.size}")
+            // OS3 首测眼睛（v2.36）：各层装上几个回传诊断，类改名=0 可见
+            val counts = installCounts.entries.joinToString(" ") { "${it.key}=${it.value}" }
+            lg("hooks installed in ${param.packageName} $counts enabled=${config.enabled} whitelist=${config.whitelist.size}")
+            reportHostDiagLater("installed pkg=${param.packageName} $counts")
             log("init", null, "hooks installed enabled=${config.enabled} wl=${config.whitelist.size}")
         } catch (t: Throwable) {
             lge("init failed", t)
@@ -1062,6 +1246,10 @@ class MiConnectModule : XposedModule() {
     // ------------------------------------------------------------ config
 
     private fun refreshConfig(force: Boolean = false) {
+        synchronized(configLock) { refreshConfigLocked(force) }
+    }
+
+    private fun refreshConfigLocked(force: Boolean = false) {
         ensureConfigBus()
         maybeRePull()
         val now = SystemClock.elapsedRealtime()
@@ -1072,7 +1260,14 @@ class MiConnectModule : XposedModule() {
             config = bus
             // 文件序号比广播新（广播漏了某次同步）：以文件为准并回填 bus，
             // 不让进程内旧配置永久压过更新的文件
-            if (CONF_FILE.canRead()) {
+            // conf 未变跳过整份 parse（审计修正，decorate 热路径文件 IO）
+            val stamp = if (CONF_FILE.canRead()) {
+                "${CONF_FILE.lastModified()}:${CONF_FILE.length()}"
+            } else {
+                ""
+            }
+            if (stamp.isNotEmpty() && stamp != lastConfStamp) {
+                lastConfStamp = stamp
                 val f = FilterConfig.load(CONF_FILE)
                 if (f.seq > bus.seq) {
                     // battery3 本地优先同广播接收：文件是设置页存货，可能比本进程旧
@@ -1081,9 +1276,12 @@ class MiConnectModule : XposedModule() {
                     ) {
                         val m = LinkedHashMap(f.battery3)
                         for ((k, v) in config.battery3) m[k] = v
-                        f.copy(battery3 = m)
+                        f.copy(
+                            battery3 = m,
+                            conn3 = FilterConfig.mergeConn3(config.conn3, f.conn3),
+                        )
                     } else {
-                        f
+                        f.copy(conn3 = FilterConfig.mergeConn3(config.conn3, f.conn3))
                     }
                     busConfig = merged
                     config = merged
@@ -1115,11 +1313,13 @@ class MiConnectModule : XposedModule() {
     private fun maybeCleanupBg() {
         if (targetPackage == Targets.EARPHONE || targetPackage == Targets.SETTINGS) return // 可选作用域不碰背景缓存文件
         val ctx = appContext ?: return
-        val current = config.bgMap
-        if (lastCleanedBgMap == current) return
-        lastCleanedBgMap = current
-        Thread {
+        if (lastCleanedBgMap == config.bgMap) return
+        // 串行清理（审计修正）：多条清理线程可互删对方保留的 zip、
+        // close 正在播放的帧源；执行时重读最新 bgMap，成功后才记账
+        bgCleanupExec.execute {
             try {
+                val current = config.bgMap
+                if (lastCleanedBgMap == current) return@execute
                 val stale = synchronized(bgLock) {
                     val out = ArrayList<LazyFrames>()
                     val it = bgLazyFrames.entries.iterator()
@@ -1127,7 +1327,7 @@ class MiConnectModule : XposedModule() {
                         val e = it.next()
                         val k = e.key.substringBefore(':')
                         val v = e.key.substringAfter(':').toLongOrNull()
-                        if (current[k] != v) {
+                        if (current[k] != v && !e.value.isPlaying()) {
                             out.add(e.value)
                             it.remove()
                             if (bgBundleVer[k] == v) bgBundleVer.remove(k)
@@ -1154,6 +1354,15 @@ class MiConnectModule : XposedModule() {
                         }
                     }
                     bgGifDelays.keys.retainAll(bgGifFrames.keys)
+                    val sit = bgStaticBitmaps.keys.iterator()
+                    while (sit.hasNext()) {
+                        val sk = sit.next()
+                        if (current[sk.substringBefore(':')] !=
+                            sk.substringAfter(':').toLongOrNull()
+                        ) {
+                            sit.remove()
+                        }
+                    }
                     val pit = bgVideoPoster.keys.iterator()
                     while (pit.hasNext()) {
                         val pk = pit.next()
@@ -1177,7 +1386,7 @@ class MiConnectModule : XposedModule() {
                                 try { f.delete() } catch (_: Throwable) {}
                             }
                         } else if (name.startsWith("mcf_bg_dl_") && name.endsWith(".tmp")) {
-                            val k = name.removePrefix("mcf_bg_dl_").removeSuffix(".tmp")
+                            val k = name.removePrefix("mcf_bg_dl_").removeSuffix(".tmp").substringBeforeLast('_')
                             val inFlight = synchronized(bgLock) { k in bgInFlight }
                             if (!inFlight) {
                                 try { f.delete() } catch (_: Throwable) {}
@@ -1185,9 +1394,17 @@ class MiConnectModule : XposedModule() {
                         }
                     }
                 }
+                // 仍有播放中的过期帧源没清：不记账，下次配置再清
+                val stillStale = synchronized(bgLock) {
+                    bgLazyFrames.keys.any { mk ->
+                        current[mk.substringBefore(':')] !=
+                            mk.substringAfter(':').toLongOrNull()
+                    }
+                }
+                if (!stillStale) lastCleanedBgMap = current
                 lg("bg cleanup done, keep=${current.keys}")
             } catch (_: Throwable) {}
-        }.start()
+        }
     }
 
     /**
@@ -1204,6 +1421,12 @@ class MiConnectModule : XposedModule() {
     }
 
     private fun registerBusWithContext(app: Context) {
+        // 检查-后-行动加锁（v2.31）：hook/诊断/主线程并发调用曾可
+        // 注册两个接收器，每份配置处理两遍
+        synchronized(busLock) { registerBusLocked(app) }
+    }
+
+    private fun registerBusLocked(app: Context) {
         if (busRegistered) return
         try {
             appContext = app
@@ -1214,9 +1437,14 @@ class MiConnectModule : XposedModule() {
             if (!noResidue) try {
                 val cacheFile = File(app.filesDir, "miconnectfilter.conf")
                 if (cacheFile.canRead()) {
-                    busConfig = FilterConfig.load(cacheFile)
-                    config = busConfig!!
-                    configSource = "cache"
+                    val cached = FilterConfig.load(cacheFile)
+                    // 缓存比已加载文件配置旧时不覆盖（审计修正）：旧版无条件
+                    // 覆盖后 pull 回来的同 seq 广播被等值守卫丢弃，卡旧配置
+                    if (cached.seq >= config.seq) {
+                        busConfig = cached
+                        config = cached
+                        configSource = "cache"
+                    }
                     lastConfigSeq = maxOf(lastConfigSeq, config.seq)
                     lg("config from private cache: enabled=${config.enabled} wl=${config.whitelist.size} bypass_until=${config.bypassUntilMs}")
                 }
@@ -1251,8 +1479,10 @@ class MiConnectModule : XposedModule() {
                         )
                         // 序号守卫：广播与 am 两条通道到达顺序不定，迟到的旧配置
                         // 不许覆盖新配置（seq=0 是旧版无序号，照常接受）
-                        if (cfg.seq in 1 until lastConfigSeq) {
-                            lg("config broadcast stale seq=${cfg.seq} < $lastConfigSeq, dropped")
+                        if (cfg.seq > 0 && cfg.seq <= lastConfigSeq) {
+                            // 等值也丢（v2.31）：直发+am 双通道同 seq
+                            // 到达两次，旧版照单全收、每份配置处理两遍
+                            lg("config broadcast stale seq=${cfg.seq} <= $lastConfigSeq, dropped")
                             return
                         }
                         if (cfg.seq > lastConfigSeq) lastConfigSeq = cfg.seq
@@ -1268,6 +1498,8 @@ class MiConnectModule : XposedModule() {
                         // 队列里积了 6264 条 BATTERY_SYNC）。非蓝牙进程直接接受
                         // 设置页的值，不合并、不回传。
                         var mergedCfg = cfg
+                        var bgChanged = false
+                        synchronized(configLock) {
                         try {
                             val local3 = config.battery3
                             if (targetPackage == "com.xiaomi.bluetooth" && local3.isNotEmpty()) {
@@ -1295,8 +1527,14 @@ class MiConnectModule : XposedModule() {
                         mergedCfg = mergedCfg.copy(
                             conn3 = FilterConfig.mergeConn3(config.conn3, mergedCfg.conn3),
                         )
+                        // 背景相关配置是否变化（v2.32）：开盖期间 conn3/battery
+                        // 更新连发配置，bgMap/bgOpts 没变时不许重贴/预热，
+                        // 否则每份配置都起一条贴图重试链抢动画帧
+                        bgChanged = config.bgMap != mergedCfg.bgMap ||
+                            config.bgOpts != mergedCfg.bgOpts
                         busConfig = mergedCfg
                         config = mergedCfg
+                        }
                         configSource = "broadcast"
                         lg("config via broadcast: enabled=${mergedCfg.enabled} wl=${mergedCfg.whitelist.size} bypass_until=${mergedCfg.bypassUntilMs} battery3=${mergedCfg.battery3}")
                         log("CONFIG", null, "via broadcast bypass_until=${cfg.bypassUntilMs} wl=${cfg.whitelist.size}")
@@ -1305,25 +1543,110 @@ class MiConnectModule : XposedModule() {
                         if (targetPackage != Targets.EARPHONE && targetPackage != Targets.SETTINGS) try {
                             val ctx = appContext
                             if (ctx != null) {
-                                File(ctx.filesDir, "miconnectfilter.conf").writeText(
-                                    FilterConfig.render(cfg.enabled, cfg.whitelist, cfg.bypassUntilMs, cfg.debug, cfg.bgMap, cfg.bgOpts, cfg.batterySync, mergedCfg.battery3, cfg.batteryKeep, cfg.seq, mergedCfg.conn3),
-                                )
+                                val rendered = FilterConfig.render(cfg.enabled, cfg.whitelist, cfg.bypassUntilMs, cfg.debug, cfg.bgMap, cfg.bgOpts, cfg.batterySync, mergedCfg.battery3, cfg.batteryKeep, cfg.seq, mergedCfg.conn3)
+                                // 主线程同步落盘卡动画帧（v2.32）：合并写单写者
+                                scheduleConfWrite(
+                                    File(ctx.filesDir, "miconnectfilter.conf"), rendered)
                             }
                         } catch (_: Throwable) {}
-                        // 配置刚到时弹窗可能已经显示、当时还没背景配置：对最近的弹窗根补一次贴图
+                        // 配置刚到时弹窗可能已经显示、当时还没背景配置：对最近的弹窗根补一次贴图。
+                        // 背景配置没变时节流 10 秒（v2.32）：conn3 连发配置不许反复
+                        // 重贴打断播放；节流到期仍补一次，兜系统重设白底的晚发竞态。
                         if (cfg.bgMap.isNotEmpty()) {
                             val r = lastBgRoot?.get()
                             val c = appContext
                             if (r != null && c != null) {
-                                r.post {
-                                    try {
-                                        decorateRoot(r, lastBgMac, c, lastBgExtraMacs)
-                                    } catch (_: Throwable) {}
+                                val nowMs = SystemClock.elapsedRealtime()
+                                val lastAt = synchronized(lastConfigDecorateAt) {
+                                    lastConfigDecorateAt[r]
+                                }
+                                if (bgChanged || lastAt == null ||
+                                    nowMs - lastAt >= 10_000L) {
+                                    synchronized(lastConfigDecorateAt) {
+                                        lastConfigDecorateAt[r] = nowMs
+                                    }
+                                    configDecorateTrailing?.let {
+                                        configDecorateHandler.removeCallbacks(it)
+                                    }
+                                    configDecorateTrailing = null
+                                    r.post {
+                                        try {
+                                            decorateRoot(r, lastBgMac, c, lastBgExtraMacs)
+                                        } catch (_: Throwable) {}
+                                    }
+                                } else {
+                                    // 节流期内排一次 trailing 补贴（审计修正）：
+                                    // 到期补贴兜系统晚发重设白底，新配置到达取消重排
+                                    configDecorateTrailing?.let {
+                                        configDecorateHandler.removeCallbacks(it)
+                                    }
+                                    val remain = 10_000L - (nowMs - lastAt)
+                                    val rootRef = WeakReference(r)
+                                    val trailing = Runnable {
+                                        val rr = rootRef.get() ?: return@Runnable
+                                        synchronized(lastConfigDecorateAt) {
+                                            lastConfigDecorateAt[rr] =
+                                                SystemClock.elapsedRealtime()
+                                        }
+                                        try {
+                                            decorateRoot(rr, lastBgMac, c, lastBgExtraMacs)
+                                        } catch (_: Throwable) {}
+                                    }
+                                    configDecorateTrailing = trailing
+                                    configDecorateHandler.postDelayed(trailing, remain)
                                 }
                             }
                         }
                         maybeCleanupBg()
-                        if (targetPackage != Targets.EARPHONE && targetPackage != Targets.SETTINGS && cfg.bgMap.isNotEmpty()) {
+                        // v2.26：页面前台期间开盖，权威态随配置到达时主动
+                        // 重判定——设置详情扫描段已跑完、耳机 app 回调可能
+                        // 不触发，不靠这一下就会定格旧显示。
+                        if (targetPackage == Targets.SETTINGS) {
+                            // v2.27：不再以 settingsDetailForeground 为门——开盖
+                            // 弹窗盖住详情页时 onPause 把标志清掉，配置恰在
+                            // 这时到达就被挡，弹窗关闭后 onResume 扫描段又
+                            // 可能先于权威态到达跑完，页面定格。只要还认得
+                            // 详情 Activity 就重扫（暂停中写文本无害，回来
+                            // 即见）；认不得也记诊断，区分没触发与判定不补。
+                            val act = settingsDetailActivityRef?.get()
+                            // v2.29 诊断实锤：config 到达设置进程后无扫描
+                            // 无 skip——decorView.post 在窗口未 attach 时
+                            // 只进 RunQueue 排队、永不执行（弹窗盖住/插件
+                            // 窗口摘除），且 post 返回 Boolean 非 null，
+                            // ?: 兜底永远走不到。调度本身走主线程 Handler，
+                            // 直接调，不经 decorView.post。
+                            lg("settings config-sync act=${act != null} fg=$settingsDetailForeground " +
+                                "destroyed=${act?.isDestroyed} attached=${act?.window?.decorView?.isAttachedToWindow}")
+                            if (act != null && !act.isDestroyed) {
+                                scheduleSettingsDetailActivityScan(act, "config-sync")
+                                startSettingsDetailWatchdog(act)
+                            } else {
+                                // v2.30：Activity 已销毁/重建 ref 失效
+                                // （诊断 act=false 后零扫描实锤），改扫
+                                // 全部窗口根并拉起看门狗周期重扫，
+                                // 关盖→开盖→关盖每轮 config 到达都刷。
+                                val handler = android.os.Handler(
+                                    android.os.Looper.getMainLooper())
+                                handler.post {
+                                    val hit = scanSettingsDetailWindows("config-sync")
+                                    if (!hit) {
+                                        reportSettingsDiag(
+                                            "detail:config-sync-skip fg=$settingsDetailForeground no-activity-ref windows-miss")
+                                    }
+                                }
+                                startSettingsDetailWatchdog(null)
+                            }
+                        }
+                        if (targetPackage == "com.milink.service") {
+                            // v2.27 融合卡片开盖刷新：卡片前台时开盖，系统
+                            // 回调可能不重渲染，权威态随配置到达时主动把
+                            // 捕获的卡片电量区按权威态重写（撤「断」换真实）。
+                            refreshFusionCardFromAuth()
+                        }
+                        if (targetPackage == Targets.EARPHONE) {
+                            earphoneReapplyFromConfig()
+                        }
+                        if (bgChanged && targetPackage != Targets.EARPHONE && targetPackage != Targets.SETTINGS && cfg.bgMap.isNotEmpty()) {
                             appContext?.let { prewarmBg(it) }
                         }
                     } catch (_: Throwable) {}
@@ -1472,6 +1795,8 @@ class MiConnectModule : XposedModule() {
 
     /** hook 某类的全部匹配方法，返回实际装上的个数（类找不到/枚举抛错返回 0）。
      *  declaredMethods 本身也在 try 里：一处抛错不许整串全不装。 */
+    @Volatile private var hookInstallTotal = 0
+
     private fun hookAll(cl: ClassLoader, className: String, methodFilter: (Method) -> Boolean,
                         hooker: (Method) -> XposedInterface.Hooker): Int {
         val cls = try { Class.forName(className, false, cl) } catch (_: Throwable) { return 0 }
@@ -1482,6 +1807,7 @@ class MiConnectModule : XposedModule() {
                 if (methodFilter(m)) {
                     hook(m).intercept(hooker(m))
                     installed++
+                    hookInstallTotal++
                 }
             } catch (_: Throwable) {}
         }
@@ -1592,11 +1918,11 @@ class MiConnectModule : XposedModule() {
                                     if (deviceConnected(devW) == false && !inOpenW && !seenAnyValid) {
                                         lg("batt write skipped disconnected $normW str=$strW")
                                     } else {
-                                        val rawW = strW.split(',').mapNotNull { it.trim().toIntOrNull() }
-                                        if (rawW.size == 3) reportConnState(normW, rawW.toIntArray())
-                                        val numsW = rawW.map { it.and(0x7F) }
-                                        if (numsW.size == 3 && numsW.all { it in 0..100 }) {
-                                            val csvW = frozenCsv(normW, numsW)
+                                        val rawW = strW.split(',').map { it.trim().toIntOrNull() }
+                                        if (rawW.size == 3 && rawW.all { it != null }) reportConnState(normW, IntArray(3) { rawW[it]!! })
+                                        val numsW = rawW.map { it?.takeIf { v -> v in 0..255 }?.and(0x7F) }
+                                        if (numsW.size == 3 && numsW.all { it != null && it in 0..100 }) {
+                                            val csvW = frozenCsv(normW, numsW.map { it!! })
                                             if (csvW != null) reportTriple(normW, csvW)
                                             else lg("batt write frozen $normW raw=$strW")
                                         } else {
@@ -1605,19 +1931,26 @@ class MiConnectModule : XposedModule() {
                                     }
                                 }
                             }
-                            if (BatteryKeepGate.vetoCacheClear(config.batterySync, config.batteryKeep) &&
-                                chain.args.getOrNull(2) == true) {
+                            if (config.batterySync && chain.args.getOrNull(2) == true) {
                                 val dev = chain.args.getOrNull(1) as? BluetoothDevice
                                 val mac = try { dev?.address } catch (_: Throwable) { null }
                                 val norm = MacUtil.normalize(mac)
                                 if (norm != null && config.whitelist.contains(norm)) {
-                                    lg("battery cache clear vetoed for $norm")
-                                    // 整机断开瞬间：把卡上最后显示的三值存下来（比缓存新）
-                                    snapshotTriple(norm, null, lastSeenTriple[norm])
+                                    // 整机断开是 seen 会话边界（v2.33）：无论 keep
+                                    // 开关都上报全断联，下一轮连接才重置 seen。
+                                    // 旧版只在 keep 开时上报，keep 关的用户全断联
+                                    // 事件被吞，下一轮单耳连接继承上一轮 seen=7，
+                                    // 没连的部位全补「断」（诊断实证 keep=false）。
                                     reportConnState(norm, intArrayOf(255, 255, 255))
-                                    frozenMask(norm).set(0b111)
-                                    reportDisconnect(norm)
-                                    return null
+                                    if (BatteryKeepGate.vetoCacheClear(
+                                            config.batterySync, config.batteryKeep)) {
+                                        lg("battery cache clear vetoed for $norm")
+                                        // 整机断开瞬间：把卡上最后显示的三值存下来（比缓存新）
+                                        snapshotTriple(norm, null, lastSeenTriple[norm])
+                                        frozenMask(norm).set(0b111)
+                                        reportDisconnect(norm)
+                                        return null
+                                    }
                                 }
                             }
                         } catch (_: Throwable) {}
@@ -1661,6 +1994,125 @@ class MiConnectModule : XposedModule() {
     )
     @Volatile private var fusionSub: FusionSub? = null
 
+    /** 最近融合卡片三值视图+设备（弱引用，v2.27）：卡片前台期间开盖，
+     *  系统回调可能不重渲染、补的「断」定格；权威态随配置广播到达时
+     *  直接按权威态重写电量区文本，撤「断」换真实值。 */
+    @Volatile private var fusionCardViewRef: WeakReference<View>? = null
+    @Volatile private var fusionCardMac: String? = null
+
+    /** 融合本地六元表上一轮真实掩码+最近一份（v2.34 关盖跃迁判定）：
+     *  本地全真实→部分连接是关盖本地证据，权威态滞后全真实时不许
+     *  定格充电；config-sync 重写也据此写「断」而非旧真实值。 */
+    private val fusionPrevLocalMask = ConcurrentHashMap<String, Int>()
+    private val fusionLastLocalSix = ConcurrentHashMap<String, List<Int>>()
+    private val fusionLocalClosed = ConcurrentHashMap.newKeySet<String>()
+
+    /** 配置到达时融合卡片重判定（milink 进程）：权威态新鲜才动，
+     *  真实槽写「N%」、断开且见过的槽写保住值「N%断」、没见过写「-」。
+     *  控件按 id 找（与标记同款 id 名），找不到只记诊断不乱写。 */
+    private fun refreshFusionCardFromAuth() {
+        try {
+            if (!config.batterySync) return
+            val view = fusionCardViewRef?.get() ?: run {
+                reportFusionDiag("auth-refresh-skip no-view"); return
+            }
+            val mac = fusionCardMac ?: run {
+                reportFusionDiag("auth-refresh-skip no-mac"); return
+            }
+            if (!config.whitelist.contains(mac)) return
+            val auth = config.conn3For(mac) ?: run {
+                reportFusionDiag("auth-refresh-skip no-auth:$mac"); return
+            }
+            val nowMs = System.currentTimeMillis()
+            if (!ConnAuthority.fresh(auth, nowMs)) {
+                reportFusionDiag("auth-refresh-skip stale:$mac"); return
+            }
+            // 关盖本地证据优先（v2.34）：本地已跃迁部分连接、权威态
+            // 还滞后全真实时，按本地六元表重写（缺位补「断」、藏充电
+            // 图标），不许旧权威值把卡片定格全真实充电。权威态变
+            // 部分/全断联到达后清除标记走正常路径。
+            val localClosed = mac in fusionLocalClosed && auth.allReal
+            if (!auth.allReal) fusionLocalClosed.remove(mac)
+            val localSix = if (localClosed) fusionLastLocalSix[mac] else null
+            val kept = parseTripleCsv(config.battery3For(mac))
+            val seen = ConnAuthority.seenMask(auth, nowMs)
+            // 槽序 [左,右,盒] 对 id 名与 seen bit（左2/右4/盒1）
+            // localSix 六元表序 [盒,左,右,盒充,左充,右充]，槽序左/右/盒取 1/2/0
+            val slots = if (localSix != null) listOf(
+                Triple(localSix.getOrNull(1) ?: -1, kept?.first, FusionBatteryFill.SLOT_LEFT),
+                Triple(localSix.getOrNull(2) ?: -1, kept?.second, FusionBatteryFill.SLOT_RIGHT),
+                Triple(localSix.getOrNull(0) ?: -1, kept?.third, FusionBatteryFill.SLOT_BOX),
+            ) else listOf(
+                Triple(auth.left, kept?.first, FusionBatteryFill.SLOT_LEFT),
+                Triple(auth.right, kept?.second, FusionBatteryFill.SLOT_RIGHT),
+                Triple(auth.box, kept?.third, FusionBatteryFill.SLOT_BOX),
+            )
+            val localCharge = if (localSix != null) listOf(
+                localSix.getOrElse(4) { 0 }, localSix.getOrElse(5) { 0 },
+                localSix.getOrElse(3) { 0 }) else null
+            val idNames = listOf(
+                "left_ear_battery_text", "right_ear_battery_text", "case_battery_text")
+            // 充电图标是独立 ImageView（MLHeadsetBatteryView 实证
+            // left/right/case_charging_icon，visibility 由 isCharging
+            // 参数定）。v2.27 只重写文本，上一轮补值渲染把图标藏掉
+            // 后开盖刷新不恢复——充电表示消失（v2.30 截图实证）。
+            val iconNames = listOf(
+                "left_ear_charging_icon", "right_ear_charging_icon", "case_charging_icon")
+            val res = view.context.resources
+            val pkg = view.context.packageName
+            var changed = 0
+            // 不经 view.post（v2.34）：卡片窗口未 attach 时只进
+            // RunQueue 排队永不执行（设置页 v2.29 同款实锤），
+            // 关盖配置到达时控制中心/弹窗盖住卡片就定格。主线程
+            // Handler 直接调度，写已摘除视图文本也无害、回来即见。
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                try {
+                    for ((idx, name) in idNames.withIndex()) {
+                        val id = res.getIdentifier(name, "id", pkg)
+                        if (id == 0) continue
+                        val tv = view.findViewById<TextView>(id) ?: continue
+                        val (authVal, keptVal, bit) = slots[idx]
+                        val target = when {
+                            authVal in 0..100 -> "$authVal%"
+                            keptVal != null && keptVal in 0..100 &&
+                                seen and bit != 0 &&
+                                // 全断联 keep 关不显示（与补值判定一致）；
+                                // 部分连接缺位照补不受 keep 挡
+                                (auth.anyReal || config.batteryKeep) ->
+                                "$keptVal%断"
+                            else -> "-"
+                        }
+                        if (tv.text?.toString() != target) {
+                            tv.text = target
+                            changed++
+                        }
+                        // 真实槽按权威充电掩码显图标，补值/「-」槽不
+                        // 伪造充电、藏图标
+                        val iconId = res.getIdentifier(iconNames[idx], "id", pkg)
+                        if (iconId != 0) {
+                            val icon = view.findViewById<View>(iconId)
+                            // 真实槽充电取或（v2.35）：localClosed 只
+                            // 影响缺位槽，真实槽本地/权威任一说充电
+                            // 就显图标；补值/「-」槽 authVal 无效藏。
+                            val want = if (authVal in 0..100 &&
+                                (localCharge?.get(idx) == 1 ||
+                                    auth.chargeMask and bit != 0)
+                            ) View.VISIBLE else View.GONE
+                            if (icon != null && icon.visibility != want) {
+                                icon.visibility = want
+                                changed++
+                            }
+                        }
+                    }
+                    if (auth.allReal && !localClosed && fusionSub?.mac == mac) fusionSub = null
+                    reportFusionDiag(
+                        "auth-refresh:$mac auth=l${auth.left}r${auth.right}b${auth.box} " +
+                            "seen=$seen changed=$changed localClosed=$localClosed via=config-sync")
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+    }
+
     private fun frozenMask(mac: String): java.util.concurrent.atomic.AtomicInteger {
         frozenSlots[mac]?.let { return it }
         val fresh = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1690,8 +2142,9 @@ class MiConnectModule : XposedModule() {
     }
 
     private fun slotVal(v: Int): Int? {
+        if (v !in 0..255 || v == 255) return null
         val m = v and 0x7F
-        return if (v != 255 && m in 0..100) m else null
+        return if (m in 0..100) m else null
     }
 
     /** 断开瞬间并三值：fresh 有效的位用 fresh，其次用断开前最后显示的 stash，
@@ -1785,7 +2238,9 @@ class MiConnectModule : XposedModule() {
                                         mergeValidSlots(norm, incoming)
                                     }
                                     lastSeenTriple[norm] = incoming.copyOf()
-                                    reportConnState(norm, incoming)
+                                    // 卡帖三值已抹 bit7，充电未知：保留缓存
+                                    // 写入刚上报的充电掩码，别擦成 0（v2.35）
+                                    reportConnState(norm, incoming, chargeKnown = false)
                                 }
                             }
                         } catch (_: Throwable) {}
@@ -1851,7 +2306,9 @@ class MiConnectModule : XposedModule() {
      * 事件），同值去重、最小间隔 2 秒防刷，60 秒没发过允许刷新时间戳
      * 防新鲜度过期。本地 config 同步更新，不等广播回来。
      */
-    private fun reportConnState(mac: String, rawLrb: IntArray) {
+    private fun reportConnState(
+        mac: String, rawLrb: IntArray, chargeKnown: Boolean = true,
+    ) {
         try {
             if (!config.batterySync || rawLrb.size != 3) return
             val slots = IntArray(3) { i -> slotVal(rawLrb[i]) ?: -1 }
@@ -1863,16 +2320,25 @@ class MiConnectModule : XposedModule() {
             val realMask = (if (slots[2] in 0..100) 1 else 0) or
                 (if (slots[0] in 0..100) 2 else 0) or
                 (if (slots[1] in 0..100) 4 else 0)
-            val seen = ConnAuthority.nextSeen(config.conn3For(mac), realMask)
-            val dedupeKey = "$csv|$seen"
+            // 充电掩码（v2.30）：原始值 bit7=充电，只认真实槽；
+            // slots 序左/右/盒，掩码 bit0=盒 bit1=左 bit2=右
+            val reportedCharge = (if (slots[2] in 0..100 && rawLrb[2] and 0x80 != 0) 1 else 0) or
+                (if (slots[0] in 0..100 && rawLrb[0] and 0x80 != 0) 2 else 0) or
+                (if (slots[1] in 0..100 && rawLrb[1] and 0x80 != 0) 4 else 0)
+            val prevConn = config.conn3For(mac)
+            // 卡帖源充电未知保留上一掩码（v2.35，见 nextChargeMask）
+            val chargeMask = ConnAuthority.nextChargeMask(
+                prevConn, realMask, reportedCharge, chargeKnown)
+            val seen = ConnAuthority.nextSeen(prevConn, realMask, processStartMs)
+            val dedupeKey = "$csv|$seen|$chargeMask"
             synchronized(lastConnSent) {
                 val prev = lastConnSent[mac]
                 if (prev != null && prev.first == dedupeKey && now - prev.second < 60_000L) return
                 lastConnSent[mac] = dedupeKey to now
             }
-            val connCsv = "$csv,$now,$seen"
+            val connCsv = "$csv,$now,$seen,$chargeMask"
             val key = MacUtil.keyOf(mac)
-            if (key != null) {
+            if (key != null) synchronized(configLock) {
                 val next = LinkedHashMap(config.conn3)
                 next[key] = connCsv
                 config = config.copy(conn3 = next)
@@ -1906,12 +2372,12 @@ class MiConnectModule : XposedModule() {
     private fun reportTriple(mac: String?, tripleCsv: String) {
         if (!config.batterySync) return
         val norm = MacUtil.normalize(mac) ?: return
-        val nums = tripleCsv.split(',').mapNotNull { it.trim().toIntOrNull()?.and(0x7F) }
-        if (nums.size != 3 || nums.any { it !in 0..100 }) {
+        val nums = tripleCsv.split(',').map { it.trim().toIntOrNull()?.takeIf { v -> v in 0..255 }?.and(0x7F) }
+        if (nums.size != 3 || nums.any { it == null || it !in 0..100 }) {
             lg("battery3 reject $norm raw=$tripleCsv")
             return
         }
-        val csv = nums.joinToString(",")
+        val csv = nums.joinToString(",") { it.toString() }
         // 先把本地配置同步到最新值，再谈广播去重：配置广播会把本进程的
         // battery3 整表覆盖成设置页渲染时的旧记录，只靠去重判断会让本地
         // 永远卡在旧值上（2026-11-23 日志实证：快照算出 (60,65,90)，
@@ -1920,6 +2386,7 @@ class MiConnectModule : XposedModule() {
         val localHas = try { key != null && config.battery3[key] == csv } catch (_: Throwable) { false }
         if (key != null && !localHas) {
             try {
+              synchronized(configLock) {
                 val next = LinkedHashMap(config.battery3)
                 next[key] = csv
                 config = config.copy(battery3 = next)
@@ -1932,6 +2399,7 @@ class MiConnectModule : XposedModule() {
                         busConfig = bc.copy(battery3 = nb)
                     }
                 }
+              }
             } catch (_: Throwable) {}
         }
         // 新三值同步落私有缓存：蓝牙进程在配置广播到达前被杀，重启后读到的
@@ -1958,7 +2426,10 @@ class MiConnectModule : XposedModule() {
         try {
             val ctx = appContext ?: return
             val c = config
-            File(ctx.filesDir, "miconnectfilter.conf").writeText(
+            // 与广播落盘共用合并写单写者（审计修正）：旧版同步直写同一
+            // 文件，两写者交错可截断成坏 conf、旧值后落盘回滚
+            scheduleConfWrite(
+                File(ctx.filesDir, "miconnectfilter.conf"),
                 FilterConfig.render(
                     c.enabled, c.whitelist, c.bypassUntilMs, c.debug, c.bgMap,
                     c.bgOpts, c.batterySync, c.battery3, c.batteryKeep, c.seq, c.conn3,
@@ -1980,9 +2451,9 @@ class MiConnectModule : XposedModule() {
             val ctx = appContext ?: return null
             val sp = ctx.getSharedPreferences("DeviceIdCached", 4)
             val raw = sp.getString("BATTERY_LEVEL_CACHED_CONFIG" + mac, null) ?: return null
-            val parts = raw.split(',').mapNotNull { it.trim().toIntOrNull()?.and(0x7F) }
-            if (parts.size != 3 || parts.any { it !in 0..100 }) null
-            else Triple(parts[0], parts[1], parts[2])
+            val parts = raw.split(',').map { it.trim().toIntOrNull()?.takeIf { v -> v in 0..255 }?.and(0x7F) }
+            if (parts.size != 3 || parts.any { it == null || it !in 0..100 }) null
+            else Triple(parts[0]!!, parts[1]!!, parts[2]!!)
         } catch (_: Throwable) { null }
     }
 
@@ -2097,8 +2568,13 @@ class MiConnectModule : XposedModule() {
 
     private fun parseTripleCsv(csv: String?): Triple<Int, Int, Int>? {
         if (csv.isNullOrBlank()) return null
-        val parts = csv.split(',').mapNotNull { it.trim().toIntOrNull() }
-        return if (parts.size == 3) Triple(parts[0], parts[1], parts[2]) else null
+        // 按位解析：坏 token 不许丢弃后错位接受（审计修正）
+        val parts = csv.split(',').map { it.trim().toIntOrNull() }
+        return if (parts.size == 3 && parts.all { it != null }) {
+            Triple(parts[0]!!, parts[1]!!, parts[2]!!)
+        } else {
+            null
+        }
     }
 
     private fun hookNotificationCancel(cl: ClassLoader) {
@@ -2195,6 +2671,31 @@ class MiConnectModule : XposedModule() {
                     }
                 }
             }
+            if (marked == 0 && idNames.isNotEmpty() && filledMask != 0) {
+                // v2.28 位置兜底：id 名对不上时（耳机 app marked=0
+                // 实证）收集全部百分比文本，恰好三个就按屏幕横坐标
+                // 左→右对应 [左,右,盒] 逐槽标；数量不对不猜
+                val texts = ArrayList<TextView>()
+                collectPercentTextViews(root, texts, 0)
+                if (texts.size == 3) {
+                    val loc = IntArray(2)
+                    val sorted = texts.sortedBy { tv ->
+                        try { tv.getLocationOnScreen(loc); loc[0] } catch (_: Throwable) { 0 }
+                    }
+                    val bits = listOf(
+                        FusionBatteryFill.SLOT_LEFT,
+                        FusionBatteryFill.SLOT_RIGHT,
+                        FusionBatteryFill.SLOT_BOX,
+                    )
+                    for ((idx, tv) in sorted.withIndex()) {
+                        if (filledMask and bits[idx] == 0) continue
+                        val t = tv.text?.toString() ?: continue
+                        if (t.endsWith("%") && !t.endsWith("%断")) {
+                            tv.text = t + "断"; marked++
+                        }
+                    }
+                }
+            }
             if (marked == 0 && (idNames.isEmpty() || filledMask == 0b111)) {
                 val texts = ArrayList<TextView>()
                 collectPercentTextViews(root, texts, 0)
@@ -2228,9 +2729,9 @@ class MiConnectModule : XposedModule() {
 
     private fun reportFusionDiag(reason: String, force: Boolean = false) {
         try {
+            val app = appContext ?: return
             val now = SystemClock.elapsedRealtime()
             if (!fusionDiagGate.offer(reason, now, force)) return
-            val app = appContext ?: return
             val proc = try {
                 Class.forName("android.app.ActivityThread")
                     .getMethod("currentProcessName").invoke(null) as? String
@@ -2251,6 +2752,33 @@ class MiConnectModule : XposedModule() {
         } catch (_: Throwable) {}
     }
 
+    /** 宿主核心层安装计数回传（v2.36，OS3 适配排查）：appContext
+     *  可能晚就绪，延后重试发送，格式同 fusion_diag。 */
+    private fun reportHostDiagLater(reason: String) {
+        Thread {
+            try {
+                repeat(15) {
+                    Thread.sleep(2_000L)
+                    ensureConfigBus()
+                    val app = appContext
+                    if (app != null) {
+                        val diag = "proc=$targetPackage reason=$reason src=$configSource " +
+                            "wl=${config.whitelist.size} sync=${config.batterySync} seq=${config.seq}"
+                        val intent = Intent(ConfigBus.BATTERY_ACTION).apply {
+                            setPackage(ConfigBus.MODULE_PACKAGE)
+                            setComponent(android.content.ComponentName(ConfigBus.MODULE_PACKAGE, "io.github.wang2035.miconnectfilter.BatterySyncReceiver"))
+                            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                            putExtra("token", ConfigBus.TOKEN)
+                            putExtra("host_diag", diag)
+                        }
+                        app.sendBroadcast(intent)
+                        return@Thread
+                    }
+                }
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
     /** 逐槽补值共用入口：数据出口与详情卡入口都走这里，保证两条路径
      *  补值条件一致（白名单/保住值/全无效才查连接态/keep 开关）。
      *  补了就更新 fusionSub 并打日志；没补返回 null。调用方负责
@@ -2264,9 +2792,45 @@ class MiConnectModule : XposedModule() {
         // 全断联；新鲜权威态合并进六元表，部分连接缺位照补不受 keep 挡
         val auth = config.conn3For(mac)
         val nowMs = System.currentTimeMillis()
-        val localSix = (0..5).map { six.getOrNull(it) ?: -1 }
-        val (mergedSix, src) = ConnAuthority.mergeSix(localSix, auth, nowMs)
+        // v2.28：剔除自己刚补过的值再合并——数据出口补过的三值再进
+        // 详情卡入口，补值槽被 localRealWins 当真实，合并全真实后
+        // 旧补值记录被清、「断」消失（mask=4 补了却不标实证）
+        val sub0 = fusionSub?.takeIf { it.mac == mac }
+        val localSix = FusionBatteryFill.sanitizeFilledLocal(
+            (0..5).map { six.getOrNull(it) ?: -1 },
+            sub0?.let { listOf(it.b, it.l, it.r, 0, 0, 0) },
+            sub0?.filledMask ?: 0,
+            if (sub0 != null) SystemClock.elapsedRealtime() - sub0.atMs else Long.MAX_VALUE,
+        )
+        // 本地 power 真实槽优先（v2.27）：开盖后 power 先变真实、权威态
+        // 滞后仍部分连接时，旧合并把真实槽压回 -1 再补「断」定格
+        // 关盖跃迁（v2.34）：本地全真实→部分连接而权威态仍全真实，
+        // 是关盖 conn3 滞后；合并若照权威值，缺位槽变回真实+充电
+        // 定格、fill 无缺位撒手。此时本地无效槽为准，缺位补「断」。
+        val localMask = ConnAuthority.localRealMask(localSix)
+        val closeTransition = ConnAuthority.localCloseTransition(
+            fusionPrevLocalMask[mac], localMask)
+        fusionPrevLocalMask[mac] = localMask
+        fusionLastLocalSix[mac] = localSix
+        val authAllRealFresh = auth != null &&
+            ConnAuthority.fresh(auth, nowMs) && auth.allReal
+        if (closeTransition && authAllRealFresh) fusionLocalClosed.add(mac)
+        if (localMask == 0b111 || (auth != null && !auth.allReal)) {
+            fusionLocalClosed.remove(mac)
+        }
+        val localClosed = mac in fusionLocalClosed && authAllRealFresh
+        val (mergedSix, src) = if (localClosed) {
+            localSix to "local-close"
+        } else {
+            ConnAuthority.mergeSix(localSix, auth, nowMs, localRealWins = true)
+        }
         lastFusionConnSource = src
+        if (authAllRealFresh && !localClosed && fusionSub?.mac == mac) {
+            // 权威态确认全真实：旧补值记录作废，视图层不许再复用
+            // mask 标「断」。只看合并全真实不行——补过的值混在本地
+            // 六元表里也会凑出全真实（v2.28）
+            fusionSub = null
+        }
         val allInvalid = (0..2).all { mergedSix[it] !in 0..100 }
         val connected = if (allInvalid) {
             ConnAuthority.connected(auth, nowMs, fusionConnected(mac)).first
@@ -2276,7 +2840,18 @@ class MiConnectModule : XposedModule() {
             batterySync = true, connected = connected,
             batteryKeep = config.batteryKeep,
             seenMask = ConnAuthority.seenMask(auth, nowMs),
-        ) ?: return null
+        ) ?: run {
+            // 开盖权威全真实、本地还停在无效槽/充电位 0（v2.30）：
+            // fill 无缺位返回 null，旧版原样放行系统六元表，卡片
+            // 渲染「-」且充电图标藏掉，之后文本重写也救不回图标。
+            // 合并六元表（带权威充电位）与本地不同就交系统渲染，
+            // mask=0 不标「断」。
+            if (mergedSix.take(3).all { it in 0..100 } && mergedSix != localSix) {
+                lg("fusion auth-real values $mac v=$mergedSix src=$src")
+                return FusionBatteryFill.Result(mergedSix, 0)
+            }
+            return null
+        }
         val v = filled.values
         fusionSub = FusionSub(
             mac, v[1], v[2], v[0], filled.filledMask,
@@ -2381,8 +2956,30 @@ class MiConnectModule : XposedModule() {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
                         val result = chain.proceed(chain.args.toTypedArray())
                         try {
+                            // 捕获三值视图供配置到达时重写（v2.27）：
+                            // 必须在 fusionSub 空检查之前（v2.34）——开盖
+                            // 全真实后 fusionSub 被清，旧版此处直接返回、
+                            // 最新卡片视图永不捕获，关盖 config 到达时
+                            // 重写写的是旧/已摘除视图，卡片定格充电。
+                            // 身份已知（y.g 认过设备）才捕获，防配错对。
+                            if (fusionCardMac != null) {
+                                (chain.thisObject as? View)?.let {
+                                    fusionCardViewRef = WeakReference(it)
+                                }
+                            }
                             val sub = fusionSub ?: return result
+                            // 身份已知且不符不标（审计修正）：另一台
+                            // 耳机同电量渲染会被误标「断」
+                            if (fusionCardMac != null && fusionCardMac != sub.mac) {
+                                return result
+                            }
                             if (SystemClock.elapsedRealtime() - sub.atMs > 5_000L) return result
+                            // 权威态全真实不标断（v2.31，与 y.g 路径一致）
+                            val authV = config.conn3For(sub.mac)
+                            if (authV != null && ConnAuthority.fresh(
+                                    authV, System.currentTimeMillis()) && authV.allReal) {
+                                fusionSub = null; return result
+                            }
                             val l = (chain.args.getOrNull(0) as? Number)?.toInt()
                             val r = (chain.args.getOrNull(1) as? Number)?.toInt()
                             val b = (chain.args.getOrNull(2) as? Number)?.toInt()
@@ -2409,7 +3006,15 @@ class MiConnectModule : XposedModule() {
                         val result = chain.proceed(chain.args.toTypedArray())
                         try {
                             val sub = fusionSub ?: return result
+                            if (fusionCardMac != null && fusionCardMac != sub.mac) {
+                                return result
+                            }
                             if (SystemClock.elapsedRealtime() - sub.atMs > 5_000L) return result
+                            val authS = config.conn3For(sub.mac)
+                            if (authS != null && ConnAuthority.fresh(
+                                    authS, System.currentTimeMillis()) && authS.allReal) {
+                                fusionSub = null; return result
+                            }
                             val v = (chain.args.getOrNull(0) as? Number)?.toInt() ?: return result
                             // 只标补的槽；数值与真实槽相同分不清时宁可漏标不误标
                             // （同值另一台耳机/真实槽误标的防护）
@@ -2461,16 +3066,26 @@ class MiConnectModule : XposedModule() {
                                         effMask = filled.filledMask
                                     } else {
                                         // 数据已在出口补过（首次渲染 S 路径）：
-                                        // 复用同轮渲染刚补的 mask 标记
+                                        // 复用同轮渲染刚补的 mask 标记；但权威态
+                                        // 已全真实（开盖刷新）时绝不复用——真实
+                                        // 三值与补值三值数值相同，复用就把真实
+                                        // 槽继续标「断」（v2.27 截图实证）
                                         val sub = fusionSub
                                         val sameTriple = sub != null && sub.mac == mac &&
                                             six.getOrNull(0) == sub.b &&
                                             six.getOrNull(1) == sub.l &&
                                             six.getOrNull(2) == sub.r
+                                        val authNow = config.conn3For(mac)
+                                        val authAllReal = authNow != null &&
+                                            ConnAuthority.fresh(
+                                                authNow, System.currentTimeMillis()) &&
+                                            authNow.allReal
+                                        if (authAllReal && sub?.mac == mac) fusionSub = null
                                         effMask = FusionBatteryFill.effectiveMask(
                                             0, sub?.filledMask ?: 0,
                                             if (sub != null) SystemClock.elapsedRealtime() - sub.atMs else Long.MAX_VALUE,
                                             sameTriple,
+                                            authAllReal = authAllReal,
                                         )
                                     }
                                 }
@@ -2479,6 +3094,16 @@ class MiConnectModule : XposedModule() {
                         val result = chain.proceed(newArgs)
                         try {
                             val m = mac
+                            // 捕获卡片三值视图+设备（v2.27）：开盖后系统
+                            // 不重渲染时，配置到达靠它重写撤「断」
+                            if (m != null) {
+                                fusionCardMac = m
+                                chain.thisObject?.let { card ->
+                                    fusionCardView(card,
+                                        "com.miui.circulate.world.view.MLHeadsetBatteryView")
+                                        ?.let { fusionCardViewRef = WeakReference(it) }
+                                }
+                            }
                             if (m != null && effMask != 0) {
                                 val card = chain.thisObject
                                 var marked = 0
@@ -2569,6 +3194,10 @@ class MiConnectModule : XposedModule() {
     /** 最近一次 onBatteryChanged 的六元表与设备，供 dealVisible 拦截判定。 */
     @Volatile private var earphoneLastSix: List<Int>? = null
     @Volatile private var earphoneLastMac: String? = null
+    /** 最近电量容器（弱引用）：开盖后权威态经配置广播到达时，
+     *  app 自己的 onBatteryChanged 可能不触发（连接未断、数据未变），
+     *  靠配置到达主动重渲染，撤掉补的「断」换真实值（v2.26）。 */
+    @Volatile private var earphoneContainerRef: WeakReference<View>? = null
 
     /** 耳机 app 诊断/心跳回传：设置页凭 earphone_diag_at 新鲜度判定
      *  com.mi.earphone 是否已勾选作用域（LSPosed 作用域不可直接读）。
@@ -2660,26 +3289,152 @@ class MiConnectModule : XposedModule() {
      *  全局 hook 只在详情页前台时才有意义，非前台直接短路，设置日常
      *  使用零额外开销（只读一个 volatile）。 */
     @Volatile private var settingsDetailForeground = false
+    /** 最近详情页 Activity（弱引用）：页面前台期间开盖、权威态经
+     *  配置广播到达时重新扫描判定，扫描段跑完后不再错过（v2.26）。 */
+    @Volatile private var settingsDetailActivityRef: WeakReference<android.app.Activity>? = null
+    /** 自己上一轮写进详情页的文本 [左,右,盒]（v2.28）：扫描读回的
+     *  「100%」若正是自己写的，不许当本地真实证据——旧版读回当
+     *  真实，localRealWins 压过权威断开槽，补值槽永不再标「断」。 */
+    @Volatile private var settingsOwnTexts: Pair<String, List<String?>>? = null
+    /** 最近一次在设置进程窗口里找到详情电量控件的时刻（v2.30）：
+     *  详情 Activity 销毁/重建后 ref 失效、fg 被其他页面清掉时，
+     *  setText 兜底与窗口扫描靠它判断详情页还活着。 */
+    @Volatile private var settingsDetailSeenAtMs = 0L
+    /** 最近认得的详情页设备（身份经 Intent 确认，窗口扫描优先用它） */
+    @Volatile private var settingsDetailMac: String? = null
 
     /** 扫描调度代际：新调度作废旧调度的未执行延时段，多个入口
-     *  （构造器/回调/Fragment/Activity/setText）同开详情页时只跑
-     *  最新一轮，不叠加整树扫描。 */
+     *  同开详情页时只跑最新一轮，不叠加整树扫描。v2.27 拆成两条：
+     *  Activity 扫描与电量对象补值各用各的代际——旧版共用，系统
+     *  onBatteryChanged 调度会把 config-sync 的 Activity 扫描段全
+     *  作废，而电量对象 mRootView 可能是已脱离窗口的旧根，文本写
+     *  进旧树、可见页面不变，「第一次正常、之后不显示」。 */
     private val settingsScanGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private val settingsBatteryGen = java.util.concurrent.atomic.AtomicInteger(0)
 
     /** 详情页补值调度：多段延时幂等补（原渲染 10ms 落地、后续
      *  onBatteryChanged 再渲染冲掉时后续段再补回）。 */
     private fun scheduleSettingsDetailFill(self: Any, from: String) {
         try {
-            val gen = settingsScanGen.incrementAndGet()
+            val gen = settingsBatteryGen.incrementAndGet()
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             for (delay in longArrayOf(60L, 1_200L, 4_000L)) {
                 handler.postDelayed({
-                    if (gen == settingsScanGen.get()) fillSettingsDetail(self)
+                    if (gen == settingsBatteryGen.get()) fillSettingsDetail(self)
                 }, delay)
             }
         } catch (t: Throwable) {
             lge("settings detail schedule failed", t)
         }
+    }
+
+    /** 详情页前台看门狗（v2.27）：页面在前台期间每 2.5 秒重扫判定
+     *  一次。开盖全过程的触发链太长（卡帖→闸门排队→回传→同步→
+     *  广播→重扫），任一环丢了页面就定格；看门狗只在详情页前台
+     *  跑、暂停即停，判定幂等（已是目标文本不重复 setText）。 */
+    private val settingsWatchdogOn = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var settingsWatchdogDeadline = 0L
+
+    private fun startSettingsDetailWatchdog(act: android.app.Activity?) {
+        // 重开/配置到达延长截止（审计修正）：旧版 tick 计数不重置，
+        // 计数接近上限时重开详情页看门狗很快停扫
+        settingsWatchdogDeadline = SystemClock.elapsedRealtime() + 600_000L
+        if (!settingsWatchdogOn.compareAndSet(false, true)) return
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        var ticks = 0
+        fun tick() {
+            // v2.29：旧版 fg=false 即停——开盖弹窗盖住详情页触发
+            // onPause，看门狗第一次 tick 就死。v2.30 诊断实锤更深
+            // 一层：详情 Activity onResume 后约 1 秒就 destroyed
+            // （插件跳板/页面重建），ref 随之失效，之后 config 到达
+            // 全是 config-sync-skip act=false，可见页面再没被扫过。
+            // 看门狗不再绑单个 Activity：活着扫它，死了扫本进程
+            // 全部窗口根找电量控件，10 分钟上限防无界扫描；
+            // config 到达/onResume 可重启。
+            ticks++
+            if (SystemClock.elapsedRealtime() > settingsWatchdogDeadline) {
+                settingsWatchdogOn.set(false)
+                lg("settings watchdog stop ticks=$ticks")
+                return
+            }
+            try {
+                val cur = settingsDetailActivityRef?.get()
+                val seenStale = settingsDetailSeenAtMs == 0L ||
+                    SystemClock.elapsedRealtime() - settingsDetailSeenAtMs > 600_000L
+                if ((cur == null || cur.isDestroyed) && seenStale) {
+                    // 离开详情页超 10 分钟停扫（v2.31 功耗），
+                    // config/onResume 可重启；异常不许把开关卡死
+                    settingsWatchdogOn.set(false)
+                    lg("settings watchdog stop detail-stale ticks=$ticks")
+                    return
+                }
+                if (cur != null && !cur.isDestroyed) {
+                    scanSettingsDetailActivity(cur, "watchdog")
+                } else {
+                    scanSettingsDetailWindows("watchdog")
+                }
+            } catch (_: Throwable) {}
+            handler.postDelayed({ tick() }, 2_500L)
+        }
+        handler.postDelayed({ tick() }, 2_500L)
+    }
+
+    /** 窗口根兜底扫描（v2.30）：详情 Activity 已销毁/重建、ref
+     *  失效时，扫本进程全部窗口根，认「左/右/充电盒」标签结构
+     *  的电量控件。身份靠新鲜权威态：白名单里 conn3 最新且新鲜
+     *  的那台才补，认不准不补、防误补其他设备页。 */
+    private fun scanSettingsDetailWindows(from: String): Boolean {
+        try {
+            // 身份门（v2.31）：近 10 分钟没在认得的详情页见过电量
+            // 控件就不扫窗口——旧版按权威态最新鲜设备填任何带
+            // 左/右/充电盒标签的窗口，打开另一台耳机详情页会误填
+            if (settingsDetailSeenAtMs == 0L ||
+                SystemClock.elapsedRealtime() - settingsDetailSeenAtMs > 600_000L) {
+                lg("settings windows scan from=$from no-detail-seen")
+                return false
+            }
+            refreshConfig()
+            val nowMs = System.currentTimeMillis()
+            var mac: String? = null
+            var bestTs = -1L
+            val detailMac = settingsDetailMac
+            if (detailMac != null && detailMac in config.whitelist) {
+                val st = config.conn3For(detailMac)
+                if (st != null && ConnAuthority.fresh(st, nowMs)) mac = detailMac
+            }
+            if (mac == null) for (m in config.whitelist) {
+                val st = config.conn3For(m) ?: continue
+                if (ConnAuthority.fresh(st, nowMs) && st.tsMs > bestTs) {
+                    bestTs = st.tsMs
+                    mac = m
+                }
+            }
+            if (mac == null) {
+                lg("settings windows scan from=$from no-fresh-auth")
+                return false
+            }
+            for (root in allWindowRoots()) {
+                if (!root.isAttachedToWindow) continue
+                val views = settingsDetailViews(root)
+                if (views.all { it == null }) continue
+                // 不在这里刷新 seen（审计修正）：窗口扫描身份靠权威态
+                // 猜测，刷新 seen 会自我续命、离开详情页后仍误填
+                val texts = views.map { it?.get() }
+                lg("settings windows scan from=$from mac=$mac texts=$texts")
+                val localSix = SettingsBattery.sixFromDetail(
+                    SettingsBattery.rawFromText(texts[0]),
+                    SettingsBattery.rawFromText(texts[1]),
+                    SettingsBattery.rawFromText(texts[2]),
+                    texts[0], texts[1], texts[2],
+                )
+                applySettingsDetailFill(views, mac, localSix, "windows-$from")
+                return true
+            }
+            lg("settings windows scan from=$from mac=$mac no-views")
+        } catch (t: Throwable) {
+            lge("settings windows scan failed", t)
+        }
+        return false
     }
 
     private fun hookSettingsBattery(cl: ClassLoader) {
@@ -2761,11 +3516,16 @@ class MiConnectModule : XposedModule() {
                                     settingsDetailForeground = false
                                 } else {
                                     settingsDetailForeground = true
+                                    settingsDetailActivityRef = WeakReference(act)
                                     scheduleSettingsDetailActivityScan(act, "activity-${m.name}")
+                                    startSettingsDetailWatchdog(act)
                                 }
                             } else if (act != null && m.name == "onResume") {
                                 // 其他页面到前台：详情页已不在前台
                                 settingsDetailForeground = false
+                                // 诊断：详情页重建后到底是哪个 Activity
+                                // 在前台（v2.30 ref 失效后零捕获）
+                                lg("settings activity onResume ${act.javaClass.name}")
                             }
                         } catch (t: Throwable) {
                             lge("settings detail activity schedule failed", t)
@@ -2789,7 +3549,12 @@ class MiConnectModule : XposedModule() {
                         // 每条 setText 只多读一个 volatile）；节流窗内同样短路，
                         // 不走 Context 链与类名比对。文本判定不用正则：
                         // 先卡长度（「-」或「N%」最长 4），再逐字查数字。
-                        if (!settingsDetailForeground) return result
+                        // fg 被其他页面 onResume 清掉、详情 Activity
+                        // 已销毁时，近 10 分钟在窗口里见过详情控件也
+                        // 放行到节流判定（v2.30），日常零开销不变
+                        if (!settingsDetailForeground &&
+                            SystemClock.elapsedRealtime() - settingsDetailSeenAtMs > 600_000L
+                        ) return result
                         try {
                             val now = SystemClock.elapsedRealtime()
                             if (now - settingsTextScanAtMs < 2_000L) return result
@@ -2799,11 +3564,21 @@ class MiConnectModule : XposedModule() {
                                 (text.length in 2..4 && text.endsWith("%") &&
                                     text.dropLast(1).all { it.isDigit() })
                             if (!isBatteryText) return result
+                            // 自己写的文本不触发兜底扫描（v2.31 双刷新去重）
+                            if (settingsOwnTexts?.second?.contains(text) == true) return result
                             val tv = chain.thisObject as? TextView ?: return result
                             val act = activityOf(tv.context)
                             if (act != null && isHeadsetActivity(act)) {
                                 settingsTextScanAtMs = now
                                 scheduleSettingsDetailActivityScan(act, "textview-setText")
+                            } else if (settingsDetailSeenAtMs != 0L) {
+                                // 详情页不在认得的 Activity 里（重建/
+                                // 插件页）：延时扫窗口根补值
+                                settingsTextScanAtMs = now
+                                android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed({
+                                        scanSettingsDetailWindows("textview-setText")
+                                    }, 400L)
                             }
                         } catch (_: Throwable) {}
                         return result
@@ -2845,10 +3620,16 @@ class MiConnectModule : XposedModule() {
     private fun scheduleSettingsDetailActivityScan(act: android.app.Activity, from: String) {
         val gen = settingsScanGen.incrementAndGet()
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        // 插件内容异步加载，4 秒晚段兜底；新调度作废旧段不叠加
-        for (delay in longArrayOf(60L, 400L, 1_200L, 4_000L)) {
+        // 插件内容异步加载+权威态闸门/同步滞后，8 秒晚段兜底；
+        // 新调度作废旧段不叠加（看门狗另行周期重扫，不受代际影响）
+        for (delay in longArrayOf(60L, 400L, 1_200L, 4_000L, 8_000L)) {
             handler.postDelayed({
-                if (gen == settingsScanGen.get()) scanSettingsDetailActivity(act, from)
+                if (gen == settingsScanGen.get()) {
+                    // Activity 已销毁（插件跳板/重建）就扫窗口根，
+                    // 不把文本写进死树（v2.30 诊断 applied 写死树）
+                    if (act.isDestroyed) scanSettingsDetailWindows(from)
+                    else scanSettingsDetailActivity(act, from)
+                }
             }, delay)
         }
     }
@@ -2858,6 +3639,7 @@ class MiConnectModule : XposedModule() {
      *  确认不了不补。 */
     private fun scanSettingsDetailActivity(act: android.app.Activity, from: String) {
         try {
+            lg("settings detail scan from=$from fg=$settingsDetailForeground destroyed=${act.isDestroyed}")
             refreshConfig()
             val addresses = ArrayList<String?>()
             try {
@@ -2876,6 +3658,10 @@ class MiConnectModule : XposedModule() {
                     dev?.javaClass?.getMethod("getIdentityAddress")?.invoke(dev) as? String)
             } catch (_: Throwable) {}
             val mac = EarphoneBattery.matchedMac(addresses, config.whitelist)
+            if (mac != null) {
+                settingsDetailMac = mac
+                settingsDetailSeenAtMs = SystemClock.elapsedRealtime()
+            }
             if (mac == null) {
                 reportSettingsDiag("detail:activity-not-whitelisted from=$from addrs=$addresses")
                 return
@@ -3028,6 +3814,16 @@ class MiConnectModule : XposedModule() {
                 reportSettingsDiag("detail:no-root mac=$mac")
                 return
             }
+            // v2.27：mRootView 可能是页面重建后已脱离窗口的旧根，文本
+            // 写进去可见页面不变。未 attach 就改走 Activity 扫描（新鲜
+            // decorView），诊断区分补了被覆盖/写进旧树。
+            if (!root.isAttachedToWindow) {
+                val act = settingsDetailActivityRef?.get()
+                reportSettingsDiag(
+                    "detail:root-detached mac=$mac fallback=${act != null}")
+                if (act != null) scanSettingsDetailActivity(act, "battery-object-detached")
+                return
+            }
             val views = settingsDetailViews(root)
             if (views.all { it == null }) {
                 reportSettingsDiag("detail:no-views mac=$mac")
@@ -3049,9 +3845,30 @@ class MiConnectModule : XposedModule() {
     private fun applySettingsDetailFill(
         views: List<SettingsTextRef?>, mac: String, localSix: List<Int>, from: String,
     ) {
+        // seen 只在 Activity 身份确认处刷新（审计修正）
         val auth = config.conn3For(mac)
         val nowMs = System.currentTimeMillis()
-        val (mergedSix, connStateSrc) = ConnAuthority.mergeSix(localSix, auth, nowMs)
+        // v2.28 剔除自己写过的纯百分比：权威态新鲜且该槽断开、页面
+        // 文本正是自己上一轮写的「N%」时，本地槽按无效处理，让
+        // 权威态裁决补「断」；系统自己写的真实值不受影响
+        val own = settingsOwnTexts?.takeIf { it.first == mac }?.second
+        val effLocalSix = if (auth != null && ConnAuthority.fresh(auth, nowMs) && own != null) {
+            val authByView = listOf(auth.left, auth.right, auth.box) // [左,右,盒]
+            val sixIdx = listOf(1, 2, 0)
+            val out = localSix.toMutableList()
+            for (i in 0..2) {
+                val cur = views[i]?.get()
+                if (authByView[i] !in 0..100 && cur != null && cur == own[i] &&
+                    cur.matches(Regex("\\d+%"))) {
+                    out[sixIdx[i]] = -1
+                }
+            }
+            out
+        } else localSix
+        // 本地文本真实槽优先（v2.27）：开盖后系统先写真实值、权威态
+        // 滞后仍部分连接时，不许把真实槽压回 -1 再补「断」
+        val (mergedSix, connStateSrc) =
+            ConnAuthority.mergeSix(effLocalSix, auth, nowMs, localRealWins = true)
         val anyReal = mergedSix.take(3).any { it in 0..100 }
         val (frameworkConn, frameworkSrc) =
             if (ConnAuthority.fresh(auth, nowMs) || anyReal) {
@@ -3075,22 +3892,40 @@ class MiConnectModule : XposedModule() {
             connected = effConnected,
             batteryKeep = config.batteryKeep,
             seenMask = ConnAuthority.seenMask(auth, nowMs),
+            localSix = effLocalSix,
+            // 纯「N%」只写权威确认真实的槽（v2.28）；权威不新鲜时
+            // 合并六元表即本地表，传全真实不误伤系统自己渲染的值
+            authRealMask = if (auth != null && ConnAuthority.fresh(auth, nowMs)) {
+                auth.realMask
+            } else 0b111,
         )
+        var applied = 0
+        if (texts != null) {
+            for (i in 0..2) {
+                val text = texts[i] ?: continue
+                val ref = views[i] ?: continue
+                // 已是目标文本就不重复 setText（免触发重排与 setText 兜底）
+                if (ref.get() != text) {
+                    ref.set(text)
+                    applied++
+                }
+            }
+            // 记下自己写的文本，下一轮扫描读回不算本地真实（v2.28）
+            val prevOwn = settingsOwnTexts?.takeIf { it.first == mac }?.second
+            settingsOwnTexts = mac to (0..2).map { i -> texts[i] ?: prevOwn?.getOrNull(i) }
+        }
+        // 诊断带权威态原值/seen/年龄+落文本后回读：区分没触发重扫
+        // （无此行）、触发了判定不补（reason=no-fill+auth/seen）、
+        // 补了被系统渲染覆盖（applied>0 但下一轮 readback 变回「-」）
+        val authDesc = auth?.let {
+            "l${it.left}r${it.right}b${it.box} seen=${it.seenMask} ageMs=${nowMs - it.tsMs}"
+        } ?: "none"
+        val readback = views.map { it?.get() }
         reportSettingsDiag(
             "detail:$reason mac=$mac conn=$effConnected connSrc=$connSrc " +
-                "connState=$connStateSrc localSix=$localSix from=$from",
+                "connState=$connStateSrc auth=$authDesc localSix=$localSix " +
+                "applied=$applied readback=$readback from=$from",
         )
-        if (texts == null) return
-        var applied = 0
-        for (i in 0..2) {
-            val text = texts[i] ?: continue
-            val ref = views[i] ?: continue
-            // 已是目标文本就不重复 setText（免触发重排与 setText 兜底）
-            if (ref.get() != text) {
-                ref.set(text)
-                applied++
-            }
-        }
         lg("settings detail battery $mac: texts=$texts applied=$applied from=$from")
     }
 
@@ -3112,15 +3947,21 @@ class MiConnectModule : XposedModule() {
         return out
     }
 
+    @Volatile private var earphoneModelReflectFailed = false
+
     /** 当前活跃设备模型（DeviceManagerExtKt.getInstance(Companion) 反射链）。 */
     private fun earphoneCurrentModel(cl: ClassLoader): Any? {
         return try {
+            earphoneModelReflectFailed = false
             val dmCls = Class.forName("com.mi.earphone.device.manager.export.DeviceManager", false, cl)
             val companion = dmCls.getField("Companion").get(null)
             val extKt = Class.forName("com.mi.earphone.device.manager.export.DeviceManagerExtKt", false, cl)
             val mgr = extKt.getMethod("getInstance", companion.javaClass).invoke(null, companion)
             mgr?.javaClass?.getMethod("getCurrentActiveDeviceModel")?.invoke(mgr)
-        } catch (_: Throwable) { null }
+        } catch (_: Throwable) {
+            earphoneModelReflectFailed = true
+            null
+        }
     }
 
     /** 当前设备连接态：优先耳机 app 自己的 isDeviceConnected，
@@ -3150,7 +3991,13 @@ class MiConnectModule : XposedModule() {
             } catch (_: Throwable) { null }
             addrs.addAll(earphoneAddresses(info))
             EarphoneBattery.matchedMac(addrs, config.whitelist)?.let { return it }
+            // 当前模型存在但不是白名单设备：不许回退上一台（审计修正，
+            // 切到非白名单耳机后会拿旧设备电量填当前容器）
+            return null
         }
+        // 反射链全灭时不回退上一台：切设备后会拿旧 mac 误填（v2.36）；
+        // 模型真为 null（无活跃设备）才回退最近事件设备
+        if (earphoneModelReflectFailed) return null
         return earphoneLastMac
     }
 
@@ -3163,7 +4010,7 @@ class MiConnectModule : XposedModule() {
         // 权威连接态优先（v2.14）：同融合/设置，部分连接不误判全断联
         val auth = config.conn3For(mac)
         val nowMs = System.currentTimeMillis()
-        val (mergedSix, connStateSrc) = ConnAuthority.mergeSix(six, auth, nowMs)
+        val (mergedSix, connStateSrc) = ConnAuthority.mergeSix(six, auth, nowMs, localRealWins = true)
         val effConnected = ConnAuthority.connected(auth, nowMs, connected).first
         val filled = FusionBatteryFill.fill(
             mergedSix, kept, whitelisted = true,
@@ -3190,26 +4037,95 @@ class MiConnectModule : XposedModule() {
                 Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             ).newInstance(v[1], v[2], v[0], v[4] != 0, v[5] != 0, v[3] != 0)
+            // 先解析 setView（走父类链）再改字段：旧版字段先置 true、
+            // setView 失败不回滚，留半成品空电量区（v2.36）
+            var setView: java.lang.reflect.Method? = null
+            var sc: Class<*>? = container.javaClass
+            while (sc != null && setView == null) {
+                try { setView = sc.getDeclaredMethod("setView", biCls) }
+                catch (_: Throwable) { sc = sc.superclass }
+            }
+            if (setView == null) return 0
+            setView.isAccessible = true
+            var visField: java.lang.reflect.Field? = null
+            var prevVis = false
             var cls: Class<*>? = container.javaClass
             while (cls != null) {
                 try {
                     val f = cls.getDeclaredField("dealVisible")
                     f.isAccessible = true
+                    prevVis = f.getBoolean(container)
                     f.setBoolean(container, true)
+                    visField = f
                     break
                 } catch (_: Throwable) { cls = cls.superclass }
             }
-            val setView = container.javaClass.getDeclaredMethod("setView", biCls)
-            setView.isAccessible = true
-            setView.invoke(container, bi)
+            try {
+                setView.invoke(container, bi)
+            } catch (t: Throwable) {
+                try { visField?.setBoolean(container, prevVis) } catch (_: Throwable) {}
+                throw t
+            }
         } catch (t: Throwable) {
             lge("earphone apply fill failed", t)
             return 0
         }
         container.visibility = View.VISIBLE
-        return fusionMarkPercentTexts(container, listOf(
+        val ids = listOf(
             "chargeLPercentView", "chargeRPercentView", "chargeBoxPercentView",
-        ), filled.filledMask)
+        )
+        val marked = fusionMarkPercentTexts(container, ids, filled.filledMask)
+        // setView 可能异步落地文本，下一帧再标一次（幂等，已标跳过）
+        if (filled.filledMask != 0) {
+            container.post {
+                try { fusionMarkPercentTexts(container, ids, filled.filledMask) }
+                catch (_: Throwable) {}
+            }
+        }
+        return marked
+    }
+
+    /** 开盖真实值刷新（v2.26）：补值判定不成立但权威态新鲜且三槽
+     *  全真实时，用权威值重渲染撤掉之前补的「断」。旧版 fill 返回
+     *  null 就撒手，app 原渲染又因数据未变不重画，断联旧值定格，
+     *  只有拿出耳机+重开 app 才刷新。返回是否已刷新。 */
+    private fun earphoneRefreshReal(container: View, mac: String?, six: List<Int>): Boolean {
+        if (mac == null || !config.batterySync) return false
+        val auth = config.conn3For(mac)
+        val nowMs = System.currentTimeMillis()
+        if (!ConnAuthority.fresh(auth, nowMs)) return false
+        val (mergedSix, src) = ConnAuthority.mergeSix(six, auth, nowMs, localRealWins = true)
+        if ((0..2).any { mergedSix[it] !in 0..100 }) return false
+        earphoneContainerRef = WeakReference(container)
+        earphoneApplyFill(container, FusionBatteryFill.Result(mergedSix, 0))
+        lg("earphone battery auth-real refresh $mac v=$mergedSix connState=$src")
+        reportEarphoneDiag("auth-real-refresh:$mac v=$mergedSix connState=$src")
+        return true
+    }
+
+    /** 配置广播到达后主动重判定（耳机 app）：开盖事件不一定触发
+     *  onBatteryChanged，权威态随配置到达时补一轮渲染。 */
+    private fun earphoneReapplyFromConfig() {
+        val container = earphoneContainerRef?.get() ?: return
+        container.post {
+            try {
+                val mac = earphoneLastMac ?: return@post
+                val six = earphoneLastSix ?: listOf(-1, -1, -1, 0, 0, 0)
+                val allInvalid = (0..2).all { six[it] !in 0..100 }
+                val connected = if (allInvalid) {
+                    earphoneConnected(container.javaClass.classLoader, mac)
+                } else null
+                val (filled, reason) = earphoneFill(mac, six, connected)
+                if (filled != null) {
+                    val marked = earphoneApplyFill(container, filled)
+                    reportEarphoneDiag("config-sync $reason marked=$marked")
+                } else if (!earphoneRefreshReal(container, mac, six)) {
+                    reportEarphoneDiag("config-sync $reason")
+                }
+            } catch (t: Throwable) {
+                lge("earphone config reapply failed", t)
+            }
+        }
     }
 
     private fun hookEarphoneBattery(cl: ClassLoader) {
@@ -3263,6 +4179,9 @@ class MiConnectModule : XposedModule() {
                             if (mac != null) {
                                 earphoneLastSix = six
                                 earphoneLastMac = mac
+                                (chain.thisObject as? View)?.let {
+                                    earphoneContainerRef = WeakReference(it)
+                                }
                             }
                             val allInvalid = (0..2).all { six[it] !in 0..100 }
                             val connected = if (allInvalid && mac != null) {
@@ -3270,10 +4189,14 @@ class MiConnectModule : XposedModule() {
                             } else null
                             val (filled, reason) = earphoneFill(mac, six, connected)
                             if (filled == null) {
-                                reportEarphoneDiag(reason)
+                                val c = chain.thisObject as? View
+                                if (c == null || !earphoneRefreshReal(c, mac, six)) {
+                                    reportEarphoneDiag(reason)
+                                }
                                 return result
                             }
                             val container = chain.thisObject as? View ?: return result
+                            earphoneContainerRef = WeakReference(container)
                             val marked = earphoneApplyFill(container, filled)
                             lg("earphone battery filled $mac mask=${filled.filledMask} marked=$marked")
                             reportEarphoneDiag("$reason marked=$marked")
@@ -3294,6 +4217,7 @@ class MiConnectModule : XposedModule() {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
                         val want = chain.args.getOrNull(0) as? Boolean
                         if (want != false) return chain.proceed(chain.args.toTypedArray())
+                        var proceeded = false
                         try {
                             refreshConfig()
                             val mac = earphoneCurrentMac(cl)
@@ -3305,8 +4229,10 @@ class MiConnectModule : XposedModule() {
                             val (filled, reason) = earphoneFill(mac, six, connected)
                             if (filled == null) {
                                 reportEarphoneDiag("dealVisible-hide $reason")
+                                proceeded = true
                                 return chain.proceed(chain.args.toTypedArray())
                             }
+                            proceeded = true
                             val result = chain.proceed(arrayOf<Any?>(true))
                             val container = chain.thisObject as? View
                             if (container != null) {
@@ -3316,6 +4242,7 @@ class MiConnectModule : XposedModule() {
                             return result
                         } catch (t: Throwable) {
                             lge("earphone dealVisible hook failed", t)
+                            if (proceeded) throw t
                         }
                         return chain.proceed(chain.args.toTypedArray())
                     }
@@ -3456,7 +4383,10 @@ class MiConnectModule : XposedModule() {
             if (view is TextView) view.text?.toString()?.let { if (it.isNotBlank()) out.add(it) }
             view.contentDescription?.toString()?.let { if (it.isNotBlank()) out.add(it) }
             if (view is ViewGroup) {
-                for (i in 0 until view.childCount) collectTexts(view.getChildAt(i), out, depth + 1)
+                for (i in 0 until view.childCount) {
+                    if (out.size > 64) break
+                    collectTexts(view.getChildAt(i), out, depth + 1)
+                }
             }
         } catch (_: Throwable) {}
     }
@@ -3478,6 +4408,8 @@ class MiConnectModule : XposedModule() {
         val addHooker: (Method) -> XposedInterface.Hooker = {
             object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
+                    var proceeded = false
+                    var proceedResult: Any? = null
                     try {
                         val view = chain.args.getOrNull(0) as? View
                         if (view != null) {
@@ -3486,6 +4418,7 @@ class MiConnectModule : XposedModule() {
                             // 无文字且没设背景：既不可能是耳机弹窗文字、
                             // 也无背景可贴，跳过关键词/MAC 扫描
                             if (texts.isEmpty() && config.bgMap.isEmpty()) {
+                                proceeded = true
                                 return chain.proceed(chain.args.toTypedArray())
                             }
                             val joined = texts.joinToString(" ").lowercase()
@@ -3502,6 +4435,7 @@ class MiConnectModule : XposedModule() {
                                     shrinkParams(args)
                                     synchronized(blockedViews) { blockedViews.add(view) }
                                     lg("window hidden mac=${probe.mac} name=${probe.deviceName}")
+                                    proceeded = true
                                     return chain.proceed(args)
                                 }
                                 // 放行的耳机窗口：弹窗若是独立窗口/Dialog，Activity 层
@@ -3519,7 +4453,11 @@ class MiConnectModule : XposedModule() {
                                 }
                             }
                         }
-                    } catch (_: Throwable) {}
+                    } catch (t: Throwable) {
+                        // proceed 已执行不许重入，但宿主异常要透传：
+                        // 吞掉会让宿主以为窗口加成功、账目错位（v2.36）
+                        if (proceeded) throw t
+                    }
                     return chain.proceed(chain.args.toTypedArray())
                 }
             }
@@ -3534,15 +4472,19 @@ class MiConnectModule : XposedModule() {
         val updHooker: (Method) -> XposedInterface.Hooker = {
             object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
+                    var proceeded = false
                     try {
                         val view = chain.args.getOrNull(0) as? View
                         val blocked = view != null && synchronized(blockedViews) { blockedViews.contains(view) }
                         if (blocked) {
                             val args = chain.args.toTypedArray()
                             shrinkParams(args)
+                            proceeded = true
                             return chain.proceed(args)
                         }
-                    } catch (_: Throwable) {}
+                    } catch (t: Throwable) {
+                        if (proceeded) throw t
+                    }
                     return chain.proceed(chain.args.toTypedArray())
                 }
             }
@@ -3586,6 +4528,14 @@ class MiConnectModule : XposedModule() {
         return try { field.get(obj) } catch (_: Throwable) { null }
     }
 
+    private fun hasField(obj: Any, name: String): Boolean {
+        var cls: Class<*>? = obj.javaClass
+        while (cls != null) {
+            try { cls.getDeclaredField(name); return true } catch (_: Throwable) { cls = cls.superclass }
+        }
+        return false
+    }
+
     private fun hookBroadcastDispatch(cl: ClassLoader) {
         hookAll(cl, "android.app.LoadedApk\$ReceiverDispatcher\$Args",
             { m -> m.name == "run" && m.parameterTypes.isEmpty() },
@@ -3595,7 +4545,12 @@ class MiConnectModule : XposedModule() {
                         try {
                             val self = chain.thisObject
                             if (self != null) {
-                                val ordered = findFieldValue(self, "mCurOrdered") as? Boolean ?: false
+                                // mCurOrdered 字段不存在（OS 改名）时 fail-open 不拦：
+                                // 误拦有序广播会让队列挂到超时（v2.36）
+                                if (!hasField(self, "mCurOrdered")) {
+                                    return chain.proceed(chain.args.toTypedArray())
+                                }
+                                val ordered = findFieldValue(self, "mCurOrdered") as? Boolean ?: true
                                 val intent = findFieldValue(self, "mCurIntent") as? Intent
                                 // 无 extras 的广播不可能带设备信息，跳过解析
                                 // （蓝牙进程广播量大，省每条的 DeviceProbe 开销）
@@ -3731,6 +4686,7 @@ if ((probe.mac != null || probe.deviceName != null) &&
                                         "onBatchScanResults" -> {
                                             hook(m).intercept(object : XposedInterface.Hooker {
                                                 override fun intercept(chain: XposedInterface.Chain): Any? {
+                                                    var proceeded = false
                                                     try {
                                                         @Suppress("UNCHECKED_CAST")
                                                         val list = chain.args.getOrNull(0) as? List<android.bluetooth.le.ScanResult>
@@ -3743,10 +4699,15 @@ if ((probe.mac != null || probe.deviceName != null) &&
                                                             if (kept.size != list.size) {
                                                                 val args = chain.args.toTypedArray()
                                                                 args[0] = kept
+                                                                proceeded = true
                                                                 return chain.proceed(args)
                                                             }
                                                         }
-                                                    } catch (_: Throwable) {}
+                                                    } catch (t: Throwable) {
+                                                        // proceed 已执行后抛错不许重入：
+                                                        // 第二次会把过滤掉的陌生耳机也放行
+                                                        if (proceeded) throw t
+                                                    }
                                                     return chain.proceed(chain.args.toTypedArray())
                                                 }
                                             })
@@ -3840,19 +4801,28 @@ private class VideoBgPlayer(
 
     @Volatile private var released = false
     @Volatile private var wantPlay = false
+    @Volatile private var finished = false
+    @Volatile private var pendingStart = false
     @Volatile private var thread: Thread? = null
     @Volatile private var current: android.graphics.Bitmap? = null
 
     fun currentFrame(): android.graphics.Bitmap? = current
 
     fun start() {
+        if (finished) return // 播一次已结束：普通 start 不许重播（审计修正）
         wantPlay = true
         synchronized(this) {
-            if (!released && thread?.isAlive != true) {
+            if (!released && !finished && thread?.isAlive != true) {
+                pendingStart = false
                 thread = Thread({ runLoop() }, "mcf-bg-video").apply {
                     isDaemon = true
                     start()
                 }
+            } else if (thread?.isAlive == true) {
+                // 线程可能正在退出：记下这次 start，finally 里补拉起，
+                // 防退出窗口内 start 被吞后永久停住；错误退出无新 start
+                // 不 respawn，防解码错误死循环
+                pendingStart = true
             }
         }
     }
@@ -3986,6 +4956,7 @@ private class VideoBgPlayer(
             var bufRels: ArrayList<Long>? =
                 if (opt.mode == BgOpt.MODE_PINGPONG) ArrayList() else null
             var bufPx = 0L
+            var lastRelUs = 0L
 
             var round = 0
             while (!released) {
@@ -4003,14 +4974,16 @@ private class VideoBgPlayer(
                     try { decoder.flush() } catch (_: Throwable) {}
                 }
                 val eos = decodeForward(extractor, decoder, rotation, clock) { bmp, rel ->
+                    lastRelUs = rel
                     val bf = bufFrames
                     val br = bufRels
                     if (bf != null && br != null) {
-                        bufPx += bmp.width.toLong() * bmp.height.toLong()
-                        if (bufPx > 48_000_000L || bf.size > 240) {
+                        val px = bmp.width.toLong() * bmp.height.toLong()
+                        if (bufPx + px > 30_000_000L || bf.size >= 240) {
                             bufFrames = null
                             bufRels = null
                         } else {
+                            bufPx += px
                             bf.add(bmp)
                             br.add(rel)
                         }
@@ -4018,7 +4991,10 @@ private class VideoBgPlayer(
                 }
                 if (!eos || released) return
                 when (opt.mode) {
-                    BgOpt.MODE_ONCE -> return
+                    BgOpt.MODE_ONCE -> {
+                        finished = true
+                        return
+                    }
                     BgOpt.MODE_PINGPONG -> {
                         val bf = bufFrames
                         val br = bufRels
@@ -4027,7 +5003,10 @@ private class VideoBgPlayer(
                         }
                         // 缓存被丢弃时退化为循环：下一轮回跳重解
                     }
-                    else -> Unit // 循环：下一轮回跳重解
+                    else -> {
+                        // 循环轮次间补最后一帧停留，防尾帧一闪而过
+                        if (!waitUntil(clock, lastRelUs + 33_000L)) return
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -4036,9 +5015,15 @@ private class VideoBgPlayer(
             try { codec?.stop() } catch (_: Throwable) {}
             try { codec?.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
+            var respawn = false
             synchronized(this) {
                 if (thread === Thread.currentThread()) thread = null
+                // 退出窗口内 start 被吞的修复：线程决定退出后、清空前
+                // 到达的 start 只设了 wantPlay，这里补拉起
+                respawn = pendingStart && wantPlay && !released && !finished
+                pendingStart = false
             }
+            if (respawn) start()
         }
     }
 
@@ -4171,6 +5156,8 @@ private class VideoBgPlayer(
         rotation: Int,
     ): android.graphics.Bitmap? {
         return try {
+            if (image.format != android.graphics.ImageFormat.YUV_420_888 ||
+                image.planes.size < 3) return null
             val crop = image.cropRect
             val w0 = crop.width()
             val h0 = crop.height()
@@ -4241,17 +5228,75 @@ private class LazyFrames private constructor(
     // 后台预解码：播放时主线程只贴图、不再同步解码（原画质帧一张解码几十 ms，
     // 在主线程解必掉帧）。解码只在显示侧采样到长边 ≤2048，存的文件不动。
     private val zipLock = Any()
-    private val decodePool = java.util.concurrent.Executors.newFixedThreadPool(4) { r ->
-        Thread(r, "mcf-bg-decode").apply { isDaemon = true }
-    }
+    // 解码池全局共享（审计修正）：每实例自带 4 线程，预热多 key 时
+    // 线程叠加抢 CPU，未 close 被 GC 的实例池线程还永不退出
+    private val decodePool get() = sharedDecodePool
     private val queued: MutableSet<Int> =
         java.util.Collections.synchronizedSet(HashSet())
 
     // 缓存像素预算（位图内存约 = 像素 × 4 字节）。多 key 聚合硬顶
-    // （v2.25）：全部 LazyFrames 实例共享 30M 像素总预算，按存活实例数
-    // 均分，预热多 key 时不再每 key 一份 30M 叠加爆蓝牙进程内存。
+    // 30M 像素（v2.25）；分配改播放优先（v2.32）：均分时预热的闲置
+    // 背景把播放中那张的预算砍半，预取窗口缩水、缓存反复淘汰重解，
+    // 动画明显卡。播放中的拿大头，闲置只留约 2 帧。
+    @Volatile private var playRefs = 0
+    private val playLock = Any()
+    @Volatile private var closed = false
+    @Volatile private var decodeGen = 0
+    private val selfPlaying: Boolean get() = playRefs > 0
+    fun isPlaying(): Boolean = selfPlaying
     private val pxBudget: Long
-        get() = 30_000_000L / maxOf(1, liveInstances.get())
+        get() = BgBudget.instanceBudgetPx(
+            liveInstances.get(), playingInstances.get(), selfPlaying)
+
+    /** 播放状态引用计数（同一帧源可被多张卡片共用）：开始播放时把
+     *  其他闲置实例的缓存立刻 trim 到闲置预算，腾出的内存归播放者。 */
+    fun setPlaying(on: Boolean) {
+        // 引用计数与 close 同锁（审计修正）：close 可由后台线程调用，
+        // 与主线程 start/pause 并发时旧版读-改-写丢增减、close 后
+        // setPlaying(true) 还把已关实例重新计入播放数
+        var trimOthers = false
+        var trimSelf = false
+        synchronized(playLock) {
+            if (closed) return
+            val was = selfPlaying
+            playRefs = (playRefs + if (on) 1 else -1).coerceAtLeast(0)
+            val now = selfPlaying
+            if (was == now) return
+            if (now) {
+                playingInstances.incrementAndGet()
+                trimOthers = true
+            } else {
+                playingInstances.decrementAndGet()
+                trimSelf = true
+            }
+        }
+        if (trimOthers) {
+            val others = synchronized(registry) { registry.filter { it !== this } }
+            for (o in others) try { o.trimCache() } catch (_: Throwable) {}
+        }
+        // 停播后按新预算 trim 自己，防双播一停一续时聚合长期超顶
+        if (trimSelf) trimCache()
+    }
+
+    /** 按当前预算淘汰缓存（闲置被播放者挤压时调用）。 */
+    private fun trimCache() {
+        // 提升代际作废已排队解码：闲置被挤压时旧任务不再解码回填抢 CPU
+        decodeGen++
+        wanted = emptySet()
+        synchronized(this) {
+            val pxList = cache.values.map { it.width.toLong() * it.height }
+            val evict = BgBudget.evictCount(pxList, pxBudget)
+            if (evict > 0) {
+                val it = cache.keys.iterator()
+                var n = evict
+                while (n > 0 && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                    n--
+                }
+            }
+        }
+    }
 
     // 一帧的像素数（首帧解出后实测）：预取窗口按 预算/帧像素 定——窗口比缓存能装的
     // 帧数还大时，还没播到的帧会被先挤出缓存、回头再重解，是掉帧的主因之一
@@ -4265,7 +5310,7 @@ private class LazyFrames private constructor(
     fun windowSize(): Int {
         val px = framePx
         if (px <= 0L) return 10
-        return ((pxBudget / px).toInt() - 2).coerceIn(5, 18)
+        return ((pxBudget / px).toInt() - 2).coerceIn(1, 18)
     }
 
     // 解码缓存按像素预算淘汰（访问序 LRU）：写入后循环淘汰到预算内
@@ -4274,6 +5319,7 @@ private class LazyFrames private constructor(
     private val cache = java.util.LinkedHashMap<Int, android.graphics.Bitmap>(16, 0.75f, true)
 
     private fun cachePut(i: Int, bmp: android.graphics.Bitmap) {
+        if (closed) return // close 后在途解码不许回填缓存
         synchronized(this) {
             cache[i] = bmp
             val pxList = cache.values.map { it.width.toLong() * it.height }
@@ -4296,10 +5342,21 @@ private class LazyFrames private constructor(
 
     init {
         liveInstances.incrementAndGet()
+        synchronized(registry) { registry.add(this) }
     }
 
     companion object {
         private val liveInstances = java.util.concurrent.atomic.AtomicInteger(0)
+        private val playingInstances = java.util.concurrent.atomic.AtomicInteger(0)
+        private val registry: MutableSet<LazyFrames> =
+            Collections.newSetFromMap(java.util.WeakHashMap())
+        private val sharedDecodePool =
+            java.util.concurrent.Executors.newFixedThreadPool(4) { r ->
+                Thread(r, "mcf-bg-decode").apply { isDaemon = true }
+            }
+
+        /** 是否已有实例在播放（闲置预热避让用）。 */
+        fun anyPlaying(): Boolean = playingInstances.get() > 0
     }
 
     private fun readJpeg(i: Int): ByteArray? {
@@ -4310,7 +5367,20 @@ private class LazyFrames private constructor(
                     ?: return null
                 if (e.size > 16L * 1024 * 1024) return null // 单条目上限，防异常帧包爆内存
                 return try {
-                    zf.getInputStream(e).use { it.readBytes() }
+                    // 流式限读：e.size=-1/谎报时 readBytes 无封顶（审计修正）
+                    zf.getInputStream(e).use { ins ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > 16L * 1024 * 1024) return null
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
                 } catch (_: Throwable) {
                     null
                 }
@@ -4324,6 +5394,7 @@ private class LazyFrames private constructor(
         val bmp = try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpg, 0, jpg.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
             val sample = BgBudget.sampleSize(maxDim, 2048)
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -4331,6 +5402,7 @@ private class LazyFrames private constructor(
         } catch (_: Throwable) {
             null
         }
+        if (bmp != null && bmp.width.toLong() * bmp.height > 8_000_000L) return null
         if (bmp != null && framePx == 0L) {
             framePx = bmp.width.toLong() * bmp.height
         }
@@ -4338,6 +5410,7 @@ private class LazyFrames private constructor(
     }
 
     fun frame(i: Int): android.graphics.Bitmap? {
+        if (i !in 0 until size) return null
         synchronized(this) { cache[i]?.let { return it } }
         val bmp = decodeRaw(i) ?: return null
         cachePut(i, bmp)
@@ -4350,8 +5423,10 @@ private class LazyFrames private constructor(
     /** 后台预解码后续帧（按帧号环形往前取；只适合启动预热，播放中要用 prefetchFrames 沿序列预取）。 */
     fun prefetch(from: Int) {
         if (size < 2) return
-        val list = ArrayList<Int>(16)
-        for (k in 1..16) {
+        // 预热只解 8 帧（v2.32）：闲置背景预解 16 帧既占预算又抢解码
+        // 线程，弹窗真播时窗口预取自会补齐
+        val list = ArrayList<Int>(8)
+        for (k in 1..8) {
             val idx = (from + k) % size
             if (idx != from) list.add(idx)
         }
@@ -4360,17 +5435,23 @@ private class LazyFrames private constructor(
 
     private fun enqueue(indices: List<Int>) {
         if (size < 2) return
-        wanted = indices.toSet()
+        // wanted 合并不替换（v2.32）：旧版每次预取整表替换，排队中还没
+        // 解的后续帧被新一轮（尤其重贴触发的从头预取）踢出 wanted 直接
+        // 跳过，播到时缓存没有、只能等重解。合并后过期帧至多多解一轮，
+        // 集合过大时才重置防无限膨胀。
+        wanted = if (wanted.size > 32) indices.toSet() else wanted + indices
         for (idx in indices) {
             if (idx < 0 || idx >= size) continue
             val need = synchronized(this) {
                 !cache.containsKey(idx) && queued.add(idx)
             }
             if (!need) continue
+            val gen = decodeGen
             try {
                 decodePool.execute {
                     try {
-                        if (idx in wanted && frameCached(idx) == null) {
+                        if (gen == decodeGen && !closed && idx in wanted &&
+                            frameCached(idx) == null) {
                             decodeRaw(idx)?.let { bmp -> cachePut(idx, bmp) }
                         }
                     } catch (_: Throwable) {
@@ -4391,11 +5472,21 @@ private class LazyFrames private constructor(
 
     fun close() {
         if (closedOnce.compareAndSet(false, true)) {
+            synchronized(playLock) {
+                closed = true
+                if (selfPlaying) playingInstances.decrementAndGet()
+                playRefs = 0
+            }
+            decodeGen++
+            wanted = emptySet()
             liveInstances.decrementAndGet()
+            synchronized(registry) { registry.remove(this) }
             synchronized(this) { cache.clear() }
+            // zip 关闭与读取同锁，防并发 readJpeg 读到已关文件
+            synchronized(zipLock) {
+                try { zipFile?.close() } catch (_: Throwable) {}
+            }
         }
-        try { decodePool.shutdownNow() } catch (_: Throwable) {}
-        try { zipFile?.close() } catch (_: Throwable) {}
     }
 }
 
@@ -4452,10 +5543,25 @@ private class ClippedBgDrawable(
     private var gifElapsedBase = 0L
     private var gifFrame = 0
     private var lastLazyBmp: android.graphics.Bitmap? = null
+    @Volatile private var released = false
+    private var animStartedOnce = false
+    private var lazyFailIdx = -1
+    private var lazyFailCount = 0
     private val gifTick = object : Runnable {
         override fun run() {
             val tl = gifTimeline ?: return
             if (!gifPlaying) return
+            // 背景已被系统换掉/卡片销毁（callback 被摘）：停时钟释放播放
+            // 预算（v2.32），旧版 LOOP 模式 tick 空转预取到进程死
+            if (callback == null) {
+                gifElapsedBase += android.os.SystemClock.uptimeMillis() - gifStartStamp
+                gifPlaying = false
+                gifWantPlay = false
+                try { lazyFrames?.setPlaying(false) } catch (_: Throwable) {}
+                try { videoPlayer?.release() } catch (_: Throwable) {}
+                try { animated?.stop() } catch (_: Throwable) {}
+                return
+            }
             val eff = GifTimeline.effective(
                 gifElapsedBase + (android.os.SystemClock.uptimeMillis() - gifStartStamp),
                 opt.speedPct,
@@ -4470,6 +5576,7 @@ private class ClippedBgDrawable(
                 gifElapsedBase += android.os.SystemClock.uptimeMillis() - gifStartStamp
                 gifPlaying = false
                 gifDone = true
+                try { lazyFrames?.setPlaying(false) } catch (_: Throwable) {}
                 return
             }
             val nextEff = tl.nextChangeAt(eff)
@@ -4477,6 +5584,7 @@ private class ClippedBgDrawable(
                 gifElapsedBase += android.os.SystemClock.uptimeMillis() - gifStartStamp
                 gifPlaying = false
                 gifDone = true
+                try { lazyFrames?.setPlaying(false) } catch (_: Throwable) {}
                 return
             }
             val delayReal = ((nextEff - eff) * 100 / opt.speedPct).coerceIn(2L, 60_000L) + 1
@@ -4488,24 +5596,44 @@ private class ClippedBgDrawable(
         animated?.callback = this
     }
 
+    /** 当前播放位置（有效 ms）：播放中含本段已走时间，暂停时即冻结位置。 */
+    private fun currentEffMs(): Long {
+        val base = gifElapsedBase +
+            if (gifPlaying) android.os.SystemClock.uptimeMillis() - gifStartStamp else 0L
+        return GifTimeline.effective(base, opt.speedPct)
+    }
+
     fun startIfAnimated() {
-        try { animated?.start() } catch (_: Throwable) {}
-        try { videoPlayer?.start() } catch (_: Throwable) {}
-        try {
-            val tl = gifTimeline
-            if (tl != null && lazyFrames != null) {
-                val eff = GifTimeline.effective(gifElapsedBase, opt.speedPct)
-                lazyFrames.prefetchFrames(tl.upcoming(eff, lazyFrames.windowSize() + 1))
-            } else {
-                lazyFrames?.prefetch(gifFrame)
-            }
-        } catch (_: Throwable) {}
+        if (released) return
+        // 系统动图/视频只首启（审计修正）：重试轮次反复 start 会让
+        // 播一次模式播完后从头重播；暂停恢复走 setVisible
+        if (!animStartedOnce) {
+            animStartedOnce = true
+            try { animated?.start() } catch (_: Throwable) {}
+            try { videoPlayer?.start() } catch (_: Throwable) {}
+        }
+        // 播放中被重贴/重试轮次反复 start 时不许再预取（v2.32）：旧版
+        // 按 gifElapsedBase（播放中恒为起始偏移）从头预取，把后续帧
+        // 踢出 wanted、早期帧挤掉缓存里的 upcoming，越播越卡。播放中
+        // 预取由 tick 沿序列维护，这里只在未播放时按当前位置预热。
+        if (!gifPlaying) {
+            try {
+                val tl = gifTimeline
+                if (tl != null && lazyFrames != null) {
+                    lazyFrames.prefetchFrames(
+                        tl.upcoming(currentEffMs(), lazyFrames.windowSize() + 1))
+                } else {
+                    lazyFrames?.prefetch(gifFrame)
+                }
+            } catch (_: Throwable) {}
+        }
         gifWantPlay = true
         startGif()
     }
 
     /** 背景被换掉时停掉一切播放（视频解码线程、GIF 时钟、系统动图）。 */
     fun release() {
+        released = true
         gifWantPlay = false
         pauseGif()
         try { videoPlayer?.release() } catch (_: Throwable) {}
@@ -4517,6 +5645,7 @@ private class ClippedBgDrawable(
         if (gifTimeline == null || gifPlaying || !gifWantPlay || gifDone) return
         gifPlaying = true
         gifStartStamp = android.os.SystemClock.uptimeMillis()
+        try { lazyFrames?.setPlaying(true) } catch (_: Throwable) {}
         gifHandler.removeCallbacks(gifTick)
         gifHandler.post(gifTick)
     }
@@ -4525,6 +5654,7 @@ private class ClippedBgDrawable(
         if (!gifPlaying) return
         gifElapsedBase += android.os.SystemClock.uptimeMillis() - gifStartStamp
         gifPlaying = false
+        try { lazyFrames?.setPlaying(false) } catch (_: Throwable) {}
         gifHandler.removeCallbacks(gifTick)
     }
 
@@ -4532,9 +5662,15 @@ private class ClippedBgDrawable(
     // 回调先到本包装层，必须转发给内层，否则动图会停在第一帧（v1.23 的病根）。
     // GIF 时钟同样跟可见性走：不可见就暂停，省电且不空转。
     override fun setVisible(visible: Boolean, restart: Boolean): Boolean {
+        if (released) return super.setVisible(visible, restart)
         try { animated?.setVisible(visible, restart) } catch (_: Throwable) {}
         try {
-            if (visible) videoPlayer?.start() else videoPlayer?.pause()
+            if (visible) {
+                animStartedOnce = true
+                videoPlayer?.start()
+            } else {
+                videoPlayer?.pause()
+            }
         } catch (_: Throwable) {}
         if (visible) startGif() else pauseGif()
         return super.setVisible(visible, restart)
@@ -4596,7 +5732,7 @@ private class ClippedBgDrawable(
         val b = bounds
         if (b.width() <= 0 || b.height() <= 0) return
         // 启动自愈：贴图/可见性回调时序不对、动画没被拉起来时，draw 发现就补启动
-        if (isVisible) {
+        if (isVisible && !released) {
             if (gifTimeline != null && !gifPlaying && !gifDone) {
                 gifWantPlay = true
                 startGif()
@@ -4650,9 +5786,20 @@ private class ClippedBgDrawable(
                 if (cur != null) lastLazyBmp = cur
                 val bmp = cur ?: lastLazyBmp
                 if (bmp == null) {
-                    // 首帧还没解出来：后台解并延时重绘，防白底定格
-                    lazyFrames.prefetchFrames(listOf(idx))
-                    gifHandler.postDelayed({ try { invalidateSelf() } catch (_: Throwable) {} }, 120L)
+                    // 首帧还没解出来：后台解并延时重绘，防白底定格；
+                    // 同帧连续失败封顶，防损坏帧无限重解/重绘循环
+                    if (idx != lazyFailIdx) {
+                        lazyFailIdx = idx
+                        lazyFailCount = 0
+                    }
+                    if (lazyFailCount < 5) {
+                        lazyFailCount++
+                        lazyFrames.prefetchFrames(listOf(idx))
+                        gifHandler.postDelayed(
+                            { try { invalidateSelf() } catch (_: Throwable) {} },
+                            120L * lazyFailCount,
+                        )
+                    }
                 }
                 if (bmp != null) {
                     val src = cropRect(bmp.width, bmp.height, b.width(), b.height())

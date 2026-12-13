@@ -15,6 +15,7 @@ object CrashLog {
     private const val FILE = "last_crash.txt"
     @Volatile private var installed = false
 
+    @Synchronized
     fun install(ctx: Context) {
         if (installed) return
         installed = true
@@ -29,6 +30,7 @@ object CrashLog {
                 } catch (_: Throwable) { "?" }
                 File(appCtx.filesDir, FILE).writeText(
                     "version=$ver time=${System.currentTimeMillis()} thread=${thread.name}\n$sw"
+                        .take(6000)
                 )
             } catch (_: Throwable) {}
             if (prev != null) prev.uncaughtException(thread, e)
@@ -41,10 +43,14 @@ object CrashLog {
 
     fun read(ctx: Context): String? = try {
         val f = File(ctx.filesDir, FILE)
-        if (f.exists()) f.readText().take(6000) else null
+        if (f.exists()) f.bufferedReader().use { r ->
+            val buf = CharArray(6000); val n = r.read(buf)
+            if (n <= 0) null else String(buf, 0, n)
+        } else null
     } catch (_: Throwable) { null }
 
     private const val ERROR_FILE = "last_error.txt"
+    @Volatile private var lastNonFatalAt = 0L
 
     /**
      * 非致命异常留痕：异步回调里捕获到的异常写进私有目录，诊断导出
@@ -52,6 +58,16 @@ object CrashLog {
      * 闪退后加）。不走 last_crash 弹窗，免得没崩也弹「上次崩溃」。
      */
     fun recordNonFatal(ctx: Context, where: String, t: Throwable) {
+        // 诊断关时不记非致命留痕（v2.31 关=停新记录）；致命崩溃照记
+        try {
+            if (!ConfSync.safeBool(ConfSync.prefs(ctx), "debug", false)) return
+        } catch (_: Throwable) {
+            return // 读不到开关默认不写，守住关诊断不记录
+        }
+        // 限频：热路径连环异常不许主线程反复写文件
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastNonFatalAt < 5_000L) return
+        lastNonFatalAt = nowMs
         try {
             val sw = StringWriter()
             t.printStackTrace(PrintWriter(sw))
@@ -67,7 +83,10 @@ object CrashLog {
 
     fun readNonFatal(ctx: Context): String? = try {
         val f = File(ctx.filesDir, ERROR_FILE)
-        if (f.exists()) f.readText().take(6000) else null
+        if (f.exists()) f.bufferedReader().use { r ->
+            val buf = CharArray(6000); val n = r.read(buf)
+            if (n <= 0) null else String(buf, 0, n)
+        } else null
     } catch (_: Throwable) { null }
 
     fun clear(ctx: Context) {

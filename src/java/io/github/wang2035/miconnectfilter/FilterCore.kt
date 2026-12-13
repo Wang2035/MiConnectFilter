@@ -99,6 +99,13 @@ data class BgOpt(
 data class ConnState(
     val left: Int, val right: Int, val box: Int, val tsMs: Long,
     val seenMask: Int = 0b111,
+    /** 充电掩码（v2.30，bit0=盒 bit1=左 bit2=右）：卡帖原始值 bit7。
+     *  旧版 conn3 不带充电信息，开盖权威值刷新时本地无效槽充电位
+     *  是 0，融合/耳机/设置重渲染把充电图标抹掉（截图实证）。 */
+    val chargeMask: Int = 0,
+    /** chargeMask 是否可信（v2.31）：旧 4/5 段格式无充电信息，
+     *  chargeMask=0 与「确认未充电」不可区分，合并时不许抹本地充电位。 */
+    val chargeKnown: Boolean = true,
 ) {
     /** 真实槽掩码（bit0=盒 bit1=左 bit2=右，与 FusionBatteryFill 一致）。 */
     val realMask: Int
@@ -120,24 +127,59 @@ object ConnAuthority {
     const val MAX_AGE_MS = 5L * 60_000L
 
     fun fresh(state: ConnState?, nowMs: Long): Boolean =
-        state != null && nowMs - state.tsMs in 0..MAX_AGE_MS
+        // 未来时间戳（时钟跳变）只容忍 60 秒偏差，远期 ts 不算新鲜（v2.31）
+        state != null && nowMs - state.tsMs in -60_000L..MAX_AGE_MS
 
     /**
      * 合并六元表 [盒,左,右,盒充,左充,右充]：新鲜时权威槽覆盖本地
      * （真实槽用权威值、断开槽强制 -1，治 metadata 残留旧值）；
-     * 充电标志保留本地（权威态不带充电信息）。返回 (六元表, 来源)。
+     * 充电标志跟值来源走（v2.30 权威态带 chargeMask）。返回 (六元表, 来源)。
      */
-    fun mergeSix(localSix: List<Int>, state: ConnState?, nowMs: Long): Pair<List<Int>, String> {
+    fun mergeSix(
+        localSix: List<Int>, state: ConnState?, nowMs: Long,
+        localRealWins: Boolean = false,
+    ): Pair<List<Int>, String> {
         if (!fresh(state, nowMs)) {
             return localSix to if (state == null) "local" else "stale"
         }
         val st = state!!
+        // localRealWins（v2.27，设置详情/融合卡片）：本地槽是系统刚渲染的
+        // 真实值（详情页文本/融合 power），开盖后它先变真实、权威态经
+        // 闸门+同步滞后数秒仍是部分连接，旧合并把真实槽压回 -1 再补
+        // 「断」，卡片定格断联值。本地真实槽不许被权威断开槽覆盖；
+        // 本地无效槽仍用权威值（auth-real-refresh 靠它）。默认关，
+        // metadata 残留旧值的路径（耳机 app 等）保持权威优先不变。
+        fun slot(auth: Int, localIdx: Int): Int {
+            val local = localSix.getOrNull(localIdx) ?: -1
+            return if (localRealWins && local in 0..100 && auth !in 0..100) local else auth
+        }
+        // 充电位跟值来源走（v2.30）：权威真实槽用权威充电掩码，
+        // 本地真实槽（localRealWins）保留本地充电位，无效/补值槽 0
+        // 不伪造充电。旧版一律保留本地，本地无效槽充电位恒 0，
+        // 开盖权威值刷新重渲染后充电图标消失。
+        fun charge(auth: Int, localIdx: Int, bit: Int): Int {
+            val local = localSix.getOrNull(localIdx) ?: -1
+            val localCharge = localSix.getOrElse(localIdx + 3) { 0 }.coerceIn(0, 1)
+            return when {
+                // 真实槽充电取或（v2.35）：权威掩码可能被不带 bit7 的
+                // 卡帖源擦成 0（诊断实证），本地系统六元表该槽真实且
+                // 充电时不许被权威 0 抹掉；本地无效槽的残留充电位
+                // 不算（local 须真实），补值/断开槽仍 0 不伪造。
+                auth in 0..100 && st.chargeKnown ->
+                    if (st.chargeMask and bit != 0 ||
+                        (local in 0..100 && localCharge == 1)) 1 else 0
+                auth in 0..100 -> localCharge
+                localRealWins && local in 0..100 -> localCharge
+                else -> 0
+            }
+        }
         val six = listOf(
-            st.box, st.left, st.right,
-            localSix.getOrElse(3) { 0 }, localSix.getOrElse(4) { 0 }, localSix.getOrElse(5) { 0 },
+            slot(st.box, 0), slot(st.left, 1), slot(st.right, 2),
+            charge(st.box, 0, 1), charge(st.left, 1, 2), charge(st.right, 2, 4),
         )
         val src = when {
             st.allReal -> "auth-full"
+            localRealWins && six.take(3).all { it in 0..100 } -> "auth-partial+local-real"
             st.anyReal -> "auth-partial"
             else -> "auth-none"
         }
@@ -149,7 +191,9 @@ object ConnAuthority {
      *  旧版过期即全见过，关盖太快单耳连、佩戴超 5 分钟后盒/另一耳
      *  又会被旧值补上。无记录才不门控（全见过）。nowMs 保留签名兼容。 */
     fun seenMask(state: ConnState?, nowMs: Long): Int =
-        state?.let { it.seenMask and 0b111 } ?: 0b111
+        // 远期 ts 记录（时钟跳变残留）不门控；seen 恒含当前真实槽（v2.31）
+        state?.takeIf { it.tsMs - nowMs <= 60_000L }
+            ?.let { (it.seenMask or it.realMask) and 0b111 } ?: 0b111
 
     /**
      * 会话 seen 累积（蓝牙进程上报时算）：会话以全断联→连接为界——
@@ -158,11 +202,46 @@ object ConnAuthority {
      * 下一轮连接才重置）。上一状态过期但仍有真实槽时继承 seen：
      * 佩戴中长时间无卡帖不算新会话，别把开盖时见过的盒清掉。
      */
-    fun nextSeen(prev: ConnState?, realMask: Int): Int = when {
-        realMask == 0 -> prev?.seenMask ?: 0b111
-        prev == null || !prev.anyReal -> realMask
-        else -> (prev.seenMask or realMask) and 0b111
+    fun nextSeen(prev: ConnState?, realMask: Int, sessionStartMs: Long = 0L): Int = when {
+        realMask == 0 -> ((prev?.seenMask ?: 0b111) or (prev?.realMask ?: 0)) and 0b111
+        // 进程重启后缓存里的上一状态是重启前的会话事实（v2.33）：蓝牙
+        // 进程被重启作用域杀掉重拉时，conn3 从私有缓存回来 seen=7，
+        // 之后单耳连接继承全见过、没连的部位全补「断」（诊断实证
+        // conn3=-1,100,-1 seen=7）。上一状态早于本进程启动即视为
+        // 无上一状态，新会话 seen 只认当前真实槽。
+        prev == null || !prev.anyReal || prev.tsMs < sessionStartMs ->
+            realMask and 0b111
+        else -> (prev.seenMask or prev.realMask or realMask) and 0b111
     }
+
+    /**
+     * 上报充电掩码裁决（v2.35）：两路上报源一带 bit7 一不带——
+     * saveLastBattery 缓存写入原始值带充电位（228=100|0x80），
+     * 通知卡帖三值已抹 bit7（恒 100）。旧版两路都当权威充电，
+     * 卡帖在缓存写入后 2ms 上报 chargeMask=0 覆盖，限速闸门只留
+     * 最新，下发恒 0，融合重写据此藏充电图标（diag_12 实证：
+     * 228,100,100→mask=2，紧跟 card post 100,100,100→mask=0）。
+     * 充电未知源保留上一掩码中仍真实的槽；断开槽清充电位；
+     * 已知源（缓存写入/全断联）以其为准，充电停止靠它清。
+     */
+    fun nextChargeMask(
+        prev: ConnState?, realMask: Int, reportedMask: Int, chargeKnown: Boolean,
+    ): Int = (if (chargeKnown) reportedMask else (prev?.chargeMask ?: 0)) and
+        realMask and 0b111
+
+    /** 本地六元表真实槽掩码（bit0=盒 bit1=左 bit2=右，六元表序盒/左/右）。 */
+    fun localRealMask(six: List<Int>): Int =
+        (if (six.getOrNull(0) in 0..100) 1 else 0) or
+            (if (six.getOrNull(1) in 0..100) 2 else 0) or
+            (if (six.getOrNull(2) in 0..100) 4 else 0)
+
+    /** 关盖跃迁（v2.34）：本地上一轮全真实、这一轮变部分连接（至少一
+     *  槽真实）= 仓内耳/盒刚断开的本地证据。此时权威态若仍全真实，
+     *  是关盖 conn3 还没经闸门+同步到达 milink，旧权威值不许把本地
+     *  无效槽压回真实+充电定格；缺位按 seen 补「断」。开盖方向
+     *  （本地部分→权威全真实）不触发，auth-real-refresh 照常。 */
+    fun localCloseTransition(prevMask: Int?, localMask: Int): Boolean =
+        prevMask == 0b111 && localMask != 0 && localMask != 0b111
 
     /** 连接态裁决：新鲜时任一真实槽 = 已连接（部分或全），全断开 = false；
      *  过期/无状态回退本地判定。返回 (connected, 来源)。 */
@@ -295,7 +374,9 @@ data class FilterConfig(
                 // 充电 bit（0x80）掩掉后接受，不整条丢弃。
                 val raw = kv[1].split(',').map { it.trim().toIntOrNull() }
                 if (key.length == 12 && key.all { it.isDigit() || it in 'A'..'F' } &&
-                    raw.size == 3 && raw.all { it != null && (it and 0x7F) in 0..100 }
+                    raw.size == 3 && raw.all {
+                        it != null && (it in 0..100 || it in 128..228)
+                    }
                 ) {
                     out[key] = raw.joinToString(",") { ((it ?: 0) and 0x7F).toString() }
                 }
@@ -316,7 +397,8 @@ data class FilterConfig(
                 val key = kv[0].trim().uppercase()
                 if (key.length != 12 || !key.all { it.isDigit() || it in 'A'..'F' }) continue
                 val st = parseConnState(kv[1].trim()) ?: continue
-                out[key] = renderConnState(st)
+                val old = out[key]?.let { parseConnState(it) }
+                if (old == null || st.tsMs >= old.tsMs) out[key] = renderConnState(st)
             }
             return out
         }
@@ -329,25 +411,30 @@ data class FilterConfig(
         fun conn3Sig(map: Map<String, String>): String =
             map.entries.sortedBy { it.key }.joinToString(";") { (k, v) ->
                 val st = parseConnState(v)
-                if (st == null) "$k:$v" else "$k:${st.left},${st.right},${st.box},${st.seenMask and 0b111}"
+                if (st == null) "$k:$v" else "$k:${st.left},${st.right},${st.box},${st.seenMask and 0b111},${st.chargeMask and 0b111}"
             }
 
         fun parseConnState(text: String): ConnState? {
             val p = text.split(',').map { it.trim() }
-            // 4 段旧格式（无 seenMask）与 5 段新格式都认
-            if (p.size != 4 && p.size != 5) return null
+            // 4 段旧格式（无 seenMask）、5 段（+seen）、6 段（+charge）都认；
+            // 7 段以上取已知字段（未来加字段旧版不整条丢，v2.31）
+            if (p.size < 4) return null
             val l = p[0].toIntOrNull() ?: return null
             val r = p[1].toIntOrNull() ?: return null
             val b = p[2].toIntOrNull() ?: return null
             val ts = p[3].toLongOrNull() ?: return null
-            val seen = if (p.size == 5) p[4].toIntOrNull() ?: return null else 0b111
+            val seen = if (p.size >= 5) p[4].toIntOrNull() ?: return null else 0b111
+            val charge = if (p.size >= 6) p[5].toIntOrNull() ?: return null else 0
             if (listOf(l, r, b).any { it !in -1..100 } || ts <= 0L) return null
-            if (seen !in 0..0b111) return null
-            return ConnState(l, r, b, ts, seen)
+            if (seen !in 0..0b111 || charge !in 0..0b111) return null
+            val real = (if (b in 0..100) 1 else 0) or (if (l in 0..100) 2 else 0) or
+                (if (r in 0..100) 4 else 0)
+            return ConnState(l, r, b, ts, (seen or real) and 0b111, charge,
+                chargeKnown = p.size >= 6)
         }
 
         fun renderConnState(st: ConnState): String =
-            "${st.left},${st.right},${st.box},${st.tsMs},${st.seenMask and 0b111}"
+            "${st.left},${st.right},${st.box},${st.tsMs},${st.seenMask and 0b111},${st.chargeMask and 0b111}"
 
         /** 两份连接态表按时间戳合并：同设备新者胜，防旧广播覆盖新状态。 */
         fun mergeConn3(
@@ -357,10 +444,16 @@ data class FilterConfig(
             if (local.isEmpty()) return incoming
             if (incoming.isEmpty()) return local
             val out = LinkedHashMap(incoming)
+            val nowMs = System.currentTimeMillis()
+            fun saneTs(v: String?): Long {
+                val ts = v?.let { parseConnState(it)?.tsMs } ?: return -1L
+                // 远期 ts（时钟跳变）不许压住正常新记录（v2.31）
+                return if (ts - nowMs > 60_000L) -1L else ts
+            }
             for ((k, v) in local) {
-                val lt = parseConnState(v)?.tsMs ?: continue
-                val it2 = out[k]?.let { parseConnState(it)?.tsMs } ?: -1L
-                if (lt > it2) out[k] = v
+                val lt = saneTs(v)
+                if (lt < 0L) continue
+                if (lt > saneTs(out[k])) out[k] = v
             }
             return out
         }
@@ -764,7 +857,10 @@ object ScopeClassify {
     /** 重启名单：按 LSPosed 实际勾选（checked=作用域库已勾选包集合），
      *  只重启勾了的作用域应用；checked=null 表示库读不到，回退全部重启。 */
     fun restartList(checked: Set<String>?, all: Set<String>): List<String> =
-        checked?.let { all.intersect(it).sorted() } ?: all.sorted()
+        // 库读不到回退只重启必选 4 包（v2.31）：可选作用域未勾选时
+        // 误杀耳机/设置违反「取消勾选不启用不残留」
+        checked?.let { all.intersect(it).sorted() }
+            ?: all.filter { it != Targets.EARPHONE && it != Targets.SETTINGS }.sorted()
 }
 
 /**
@@ -1015,9 +1111,11 @@ object SettingsBattery {
         val labelSets = listOf(setOf("左", "左耳"), setOf("右", "右耳"), setOf("充电盒"))
         fun valueLike(t: String): Boolean {
             val x = t.trim()
-            return x == "-" || x.matches(Regex("\\d{1,3}%")) ||
-                x.matches(Regex("\\d{1,3}%断"))
+            if (x == "-") return true
+            val m = Regex("^(\\d{1,3})%断?$").matchEntire(x) ?: return false
+            return (m.groupValues[1].toIntOrNull() ?: -1) in 0..100
         }
+        fun parentOf(i: Int): Int = parents.getOrElse(i) { -1 }
         val used = HashSet<Int>()
         return labelSets.map { labels ->
             var found: Int? = null
@@ -1025,8 +1123,8 @@ object SettingsBattery {
                 if (texts[li].trim() !in labels) continue
                 // 同父容器内的数值控件优先（布局实证结构）
                 val sibling = texts.indices
-                    .filter { it != li && it !in used && parents[it] >= 0 &&
-                        parents[it] == parents[li] && valueLike(texts[it]) }
+                    .filter { it != li && it !in used && parentOf(it) >= 0 &&
+                        parentOf(it) == parentOf(li) && valueLike(texts[it]) }
                     .minByOrNull { kotlin.math.abs(it - li) }
                 // 兜底：树序相邻 3 个以内的数值控件
                 val near = if (sibling == null) texts.indices
@@ -1069,10 +1167,14 @@ object SettingsBattery {
         connected: Boolean?,
         batteryKeep: Boolean,
         seenMask: Int = 0b111,
+        localSix: List<Int> = six,
+        authRealMask: Int = 0b111,
     ): Pair<List<String?>?, String> {
         if (!batterySync) return null to "sync-off"
         if (!whitelisted) return null to "not-whitelisted"
-        val kept = keptLrb ?: return null to "no-kept"
+        // kept 为空不直接撒手（v2.31）：conn3 有、battery3 无时开盖
+        // 真实值刷新仍要做，补值部分自然无值可补
+        val kept = keptLrb ?: Triple(-1, -1, -1)
         // 开关语义（v2.12 用户最终拍板）：battery_sync 是总开关；
         // 全断联时 keep 开→四处都显示保住电量，keep 关→四处都不显示；
         // 部分连接缺位补值只看 sync。
@@ -1080,11 +1182,54 @@ object SettingsBattery {
             six, kept, whitelisted = true, batterySync = true,
             connected = connected, batteryKeep = batteryKeep,
             seenMask = seenMask,
-        ) ?: return null to "no-fill six=$six conn=$connected keep=$batteryKeep seen=$seenMask"
+        )
+        // v2.26 开盖刷新：权威态已变真实值（six 为合并后六元表）但
+        // 详情页本地文本还停在「-」/「N%断」（localSix 无效槽）时，
+        // fill 因无缺位返回 null，旧版直接撒手、页面定格「-」。
+        // 这类槽写权威真实值「N%」（不标断），让真实值让位刷新。
+        fun realText(slotIdx: Int): String? {
+            // v2.28：纯「N%」只许写权威态确认真实的槽。旧版只看合并
+            // 六元表，自己上一轮写进页面的「100%」被读回当本地真实，
+            // 合并后全真实、fill 不成立，补值槽永远不再标「断」
+            // （诊断 auth-partial+local-real no-fill 实证）。
+            if (authRealMask and (1 shl slotIdx) == 0) return null
+            val merged = six.getOrNull(slotIdx)
+            val local = localSix.getOrNull(slotIdx)
+            return if (merged != null && merged in 0..100 &&
+                (local == null || local !in 0..100)
+            ) "$merged%" else null
+        }
+        // 可疑槽（v2.28）：权威态新鲜（authRealMask 非全）且该槽断开，
+        // 合并六元表却有值——只能是自己旧写的纯百分比被读回当真实
+        // （进程重启后 own 记录丢失也走这条）。按补值槽处理标「断」，
+        // seen 门控与全断联 keep 语义与 fill 一致。
+        val keptBySlot = listOf(kept.third, kept.first, kept.second)
+        fun suspectText(slotIdx: Int): String? {
+            if (authRealMask == 0b111) return null
+            if (authRealMask and (1 shl slotIdx) != 0) return null
+            val merged = six.getOrNull(slotIdx)
+            if (merged == null || merged !in 0..100) return null
+            if (seenMask and (1 shl slotIdx) == 0) return "-"
+            if (authRealMask == 0 && !batteryKeep) return "-"
+            val k = if (keptBySlot[slotIdx] in 0..255) keptBySlot[slotIdx] and 0x7F else -1
+            return if (k in 0..100) "$k%断" else null
+        }
+        if (filled == null) {
+            val texts = listOf(
+                suspectText(1) ?: realText(1),
+                suspectText(2) ?: realText(2),
+                suspectText(0) ?: realText(0),
+            )
+            if (texts.any { it != null }) {
+                return texts to "auth-real-refresh six=$six authMask=$authRealMask"
+            }
+            return null to "no-fill six=$six conn=$connected keep=$batteryKeep seen=$seenMask"
+        }
         val v = filled.values // [盒,左,右,...]
         val mask = filled.filledMask
         fun text(slotIdx: Int, bit: Int): String? =
-            if (mask and bit != 0) "${v[slotIdx]}%断" else null
+            if (mask and bit != 0) "${v[slotIdx]}%断"
+            else suspectText(slotIdx) ?: realText(slotIdx)
         val texts = listOf(
             text(1, FusionBatteryFill.SLOT_LEFT),
             text(2, FusionBatteryFill.SLOT_RIGHT),
@@ -1158,7 +1303,7 @@ class BatteryBcGate(private val minIntervalMs: Long) {
      *  否则断开信号迟到、设置页按旧时序强制同步，信号语义就乱了。 */
     @Synchronized
     fun offerTriple(mac: String, csv: String, nowMs: Long): String? {
-        val s = slots.getOrPut(mac) { Slot() }
+        val s = slots.getOrPut(MacUtil.normalize(mac) ?: mac) { Slot() }
         if (!s.pendingDisc && s.pendingConn == null && nowMs - s.lastSentAt >= minIntervalMs) {
             s.lastSentAt = nowMs
             s.pendingCsv = null
@@ -1171,7 +1316,7 @@ class BatteryBcGate(private val minIntervalMs: Long) {
     /** 断开回传：true 立即广播；false 已排队。有三值排队时同样不许插队。 */
     @Synchronized
     fun offerDisc(mac: String, nowMs: Long): Boolean {
-        val s = slots.getOrPut(mac) { Slot() }
+        val s = slots.getOrPut(MacUtil.normalize(mac) ?: mac) { Slot() }
         if (s.pendingCsv == null && s.pendingConn == null && nowMs - s.lastSentAt >= minIntervalMs) {
             s.lastSentAt = nowMs
             s.pendingDisc = false
@@ -1186,7 +1331,7 @@ class BatteryBcGate(private val minIntervalMs: Long) {
      *  只留最新一份排队，与 triple/disc 同批 drain 不插队。 */
     @Synchronized
     fun offerConn(mac: String, connCsv: String, nowMs: Long): String? {
-        val s = slots.getOrPut(mac) { Slot() }
+        val s = slots.getOrPut(MacUtil.normalize(mac) ?: mac) { Slot() }
         if (s.pendingCsv == null && !s.pendingDisc && nowMs - s.lastSentAt >= minIntervalMs) {
             s.lastSentAt = nowMs
             s.pendingConn = null
@@ -1273,6 +1418,12 @@ class SyncCoalescer {
         return f
     }
 
+    /** 线程启动失败时复位（v2.31），防 running 永真吞掉后续同步。 */
+    @Synchronized
+    fun reset() {
+        running = false; pending = false; currentForce = false; pendingForce = false
+    }
+
     /** 本轮结束：有合并请求返回 true（调用方再跑一轮），否则停机。 */
     @Synchronized
     fun finish(): Boolean {
@@ -1292,8 +1443,9 @@ object BgBudget {
     /** 解码采样倍数：长边压到 ≤ limit。旧条件 maxDim/(sample*2)>=limit
      *  差一档，4095 长边 sample=1 全尺寸解（预算按 2048 算、实际近 2 倍）。 */
     fun sampleSize(maxDim: Int, limit: Int): Int {
+        if (maxDim <= 0 || limit <= 0) return 1
         var sample = 1
-        while (maxDim / sample > limit) sample *= 2
+        while (maxDim / sample > limit && sample < (1 shl 30)) sample *= 2
         return sample
     }
 
@@ -1308,6 +1460,29 @@ object BgBudget {
             evict++
         }
         return evict
+    }
+
+    /**
+     * 单个 LazyFrames 实例的解码缓存预算（v2.32）：总顶 30M 像素不变，
+     * 但不再按存活实例数均分——预热的闲置背景（用户有 2 张）会把正在
+     * 播放那张的预算砍半，预取窗口缩到个位数，解码稍慢就掉帧、缓存
+     * 还反复淘汰重解。改播放优先：播放中的拿走大头（每个闲置实例只
+     * 留 3M 像素约 2 帧保首帧即显），闲置的在别人播放时只留 3M，
+     * 没人播放时才均分。总量仍 ≤30M，OOM 硬顶不破。
+     */
+    fun instanceBudgetPx(liveInstances: Int, playingInstances: Int, selfPlaying: Boolean): Long {
+        val live = maxOf(1, liveInstances)
+        val playing = playingInstances.coerceIn(0, live)
+        if (playing == 0) return 30_000_000L / live
+        // 闲置预留总额封顶 9M（每闲置至多 3M），剩余全归播放池均分：
+        // 总量恒 ≤30M，多 key 预热/双卡同播也不破顶（审计修正）
+        val idle = live - playing
+        val idleReserve = minOf(9_000_000L, 3_000_000L * idle)
+        return if (selfPlaying) {
+            (30_000_000L - idleReserve) / playing
+        } else {
+            if (idle > 0) idleReserve / idle else 3_000_000L
+        }
     }
 
     /** 多 key 聚合预算：总量超 cap 时，从最旧 key 起淘汰（保留 keepKey），
@@ -1368,7 +1543,10 @@ object FusionBatteryFill {
         // 槽序与六元表一致：0=盒 1=左 2=右
         val cur = (0..2).map { six.getOrNull(it)?.takeIf { v -> v in 0..100 } }
         if (cur.all { it != null }) return null
-        if (cur.all { it == null } && (connected != false || !batteryKeep)) return null
+        // 确认全断联且 keep 关：四处都不显示（v2.31）——本地一槽残留
+        // 真实值时旧版按部分连接补其余槽，与耳机 app 不一致
+        if (connected == false && !batteryKeep) return null
+        if (cur.all { it == null } && connected != false) return null
         val keptBySlot = listOf(kept.third, kept.first, kept.second)
         val out = IntArray(6)
         var mask = 0
@@ -1378,7 +1556,7 @@ object FusionBatteryFill {
                 out[i] = c
                 out[i + 3] = six.getOrNull(i + 3) ?: 0
             } else {
-                val k = keptBySlot[i] and 0x7F
+                val k = if (keptBySlot[i] in 0..255) keptBySlot[i] and 0x7F else -1
                 // seen 门控（v2.22）：本轮会话从未出现过真实值的部位
                 // （关盖太快盒没连上）不补旧值，保持 -1 显示「-」
                 if (k in 0..100 && (seenMask and (1 shl i)) != 0) {
@@ -1396,6 +1574,26 @@ object FusionBatteryFill {
     }
 
     /**
+     * 剔除本地六元表里「自己刚补过」的值（v2.28）：数据出口补过的
+     * 三值会再进详情卡入口，补值槽数值与真实值无异，localRealWins
+     * 把它当真实槽压过权威断开槽，合并全真实后旧补值记录被清、
+     * 「断」标记消失。上一轮补值记录（subValues 六元表序+mask）
+     * 命中的槽按无效处理，让权威态重新裁决。纯逻辑可 JVM 测。
+     */
+    fun sanitizeFilledLocal(
+        localSix: List<Int>, subValues: List<Int>?, subMask: Int,
+        subAgeMs: Long = 0L,
+    ): List<Int> {
+        // 只剔 5 秒内自己刚补的值（v2.31）：无年龄限制时后来真实值
+        // 与旧补值同数值会被反复剔成无效、重补「断」自我续命
+        if (subValues == null || subMask == 0 || subAgeMs !in 0..5_000L) return localSix
+        return (0..5).map { i ->
+            val v = localSix.getOrElse(i) { -1 }
+            if (i < 3 && subMask and (1 shl i) != 0 && v == subValues.getOrNull(i)) -1 else v
+        }
+    }
+
+    /**
      * 视图层标记用的有效 mask（v2.4）。
      * 详情卡入口自己补值时 fillMask 就是答案；但首次渲染的数据已在
      * getBluetoothDeviceBattery 出口补过，入口再补 mask=0，此时复用
@@ -1403,7 +1601,14 @@ object FusionBatteryFill {
      * 标记只按 mask 定位槽位，不靠数值相等猜哪个槽是补的——三值同为
      * 100 时数值匹配分不清真实槽与补值槽，正是 v2.3 漏标/误标的来源。
      */
-    fun effectiveMask(fillMask: Int, subMask: Int, subAgeMs: Long, sameTriple: Boolean): Int {
+    fun effectiveMask(
+        fillMask: Int, subMask: Int, subAgeMs: Long, sameTriple: Boolean,
+        authAllReal: Boolean = false,
+    ): Int {
+        // v2.27 开盖刷新：权威态已全真实时绝不复用旧补值 mask——开盖后
+        // 真实三值与补值三值数值相同（100/100/95），旧逻辑 sameTriple
+        // 命中就把真实槽继续标「断」（还带充电图标），卡片定格断联值。
+        if (authAllReal) return 0
         if (fillMask != 0) return fillMask
         if (sameTriple && subAgeMs in 0..5_000L) return subMask
         return 0

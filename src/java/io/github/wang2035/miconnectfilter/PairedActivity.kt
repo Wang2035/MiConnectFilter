@@ -78,12 +78,33 @@ class PairedActivity : Activity() {
         listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         cardView.addView(listBox)
         root.addView(cardView)
-        setContentView(ScrollView(this).apply {
+        val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor(bg))
             // 状态栏避让落在 ScrollView 本身，滚动后内容不钻状态栏
             setPadding(0, statusBarHeight(), 0, 0)
             addView(root)
-        })
+        }
+        setContentView(scroll)
+        // 真实 inset 左右挖孔+底部导航栏（v2.36 OS3 适配）
+        try {
+            scroll.setOnApplyWindowInsetsListener { v, insets ->
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars() or
+                            android.view.WindowInsets.Type.displayCutout())
+                    v.setPadding(bars.left, maxOf(statusBarHeight(), bars.top), bars.right, bars.bottom)
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.setPadding(
+                        insets.systemWindowInsetLeft,
+                        maxOf(statusBarHeight(), insets.systemWindowInsetTop),
+                        insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+                    )
+                }
+                insets
+            }
+            scroll.requestApplyInsets()
+        } catch (_: Throwable) {}
         try {
             if (Build.VERSION.SDK_INT >= 30) {
                 val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
@@ -113,7 +134,10 @@ class PairedActivity : Activity() {
         }
     }
 
+    @Volatile private var loadGen = 0
+
     private fun loadDevices() {
+        val gen = ++loadGen
         // 点击/进入立刻给反馈，bondedDevices 是 binder IPC、逐台读别名
         // 也走 IPC，全部后台跑完再填列表（v2.12 点击审计）
         listBox.removeAllViews()
@@ -133,7 +157,7 @@ class PairedActivity : Activity() {
                 ConfSync.readWhitelist(ConfSync.prefs(this)).map { it.first }.toSet()
             } catch (_: Throwable) { emptySet() }
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed || gen != loadGen) return@runOnUiThread
                 renderDevices(entries, whitelist)
             }
         }.start()

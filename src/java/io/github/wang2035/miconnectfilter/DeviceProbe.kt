@@ -47,11 +47,17 @@ object DeviceProbe {
         var devName: String? = null
         var devBondState: Int? = null
 
+        var nodes = 0
+
         fun addText(s: String?) {
             if (s.isNullOrEmpty()) return
-            if (texts.length < 8192) texts.append(s).append('\n')
-            for (m in MacUtil.extractMacs(s)) macs.add(m)
-            for (m in MacUtil.extractMacCandidates(s)) macCandidates.add(m)
+            // 单串截断（审计修正）：超大字符串整串入内存+全文正则卡热路径
+            val t = if (s.length > 2048) s.substring(0, 2048) else s
+            if (texts.length < 8192) {
+                texts.append(t, 0, minOf(t.length, 8192 - texts.length)).append('\n')
+            }
+            for (m in MacUtil.extractMacs(t)) macs.add(m)
+            for (m in MacUtil.extractMacCandidates(t)) macCandidates.add(m)
             // 小米厂商 ID 0x038F 只认结构化字段（扫描记录 MSD key / 厂商数据
             // 字节），不认文本子串：任意文本里出现 038F 字样不算小米耳机
         }
@@ -59,6 +65,7 @@ object DeviceProbe {
 
     private fun walk(acc: Acc, value: Any?, depth: Int, seen: IdentityHashMap<Any, Boolean>) {
         if (value == null || depth > MAX_DEPTH) return
+        if (++acc.nodes > 256) return // 广度封顶，防大 Bundle/列表卡热路径
         try {
             when (value) {
                 is BluetoothDevice -> {
@@ -88,9 +95,12 @@ object DeviceProbe {
                 is Bundle -> {
                     if (seen.put(value, true) != null) return
                     for (key in value.keySet()) {
-                        acc.addText(key)
-                        @Suppress("DEPRECATION")
-                        walk(acc, value.get(key), depth + 1, seen)
+                        if (acc.nodes > 256) break
+                        try {
+                            acc.addText(key)
+                            @Suppress("DEPRECATION")
+                            walk(acc, value.get(key), depth + 1, seen)
+                        } catch (_: Throwable) {}
                     }
                 }
                 is Notification -> {
@@ -99,28 +109,31 @@ object DeviceProbe {
                     try { acc.addText(value.tickerText?.toString()) } catch (_: Throwable) {}
                     walk(acc, value.extras, depth + 1, seen)
                 }
-                is Array<*> -> for (e in value) walk(acc, e, depth + 1, seen)
-                is Iterable<*> -> for (e in value) walk(acc, e, depth + 1, seen)
+                is Array<*> -> for (e in value) {
+                    if (acc.nodes > 256) break
+                    walk(acc, e, depth + 1, seen)
+                }
+                is Iterable<*> -> for (e in value) {
+                    if (acc.nodes > 256) break
+                    walk(acc, e, depth + 1, seen)
+                }
                 is ByteArray -> {
-                    // 厂商数据里找小米 0x038F（小端 8F 03）
-                    for (i in 0 until value.size - 1) {
+                    // 厂商数据里找小米 0x038F（小端 8F 03），只扫前 4KB
+                    for (i in 0 until minOf(value.size, 4096) - 1) {
                         if (value[i] == 0x8F.toByte() && value[i + 1] == 0x03.toByte()) {
                             acc.sawXiaomiVendor = true; break
                         }
                     }
                     // 广播/厂商数据里常嵌经典地址（正序或逆序 6 字节）：与配对表
                     // 对上才采信，认出「BLE 广播地址背后的自家耳机」
-                    val bondedMacs = bondedSnapshot()?.first
-                    if (!bondedMacs.isNullOrEmpty() && value.size >= 6) {
-                        for (bm in bondedMacs) {
-                            val bytes = bm.split(':').mapNotNull {
-                                it.toIntOrNull(16)?.toByte()
-                            }
-                            if (bytes.size != 6) continue
+                    bondedSnapshot()
+                    val patterns = bondedPatternsCache
+                    if (!patterns.isNullOrEmpty() && value.size >= 6) {
+                        for ((bm, bytes) in patterns) {
                             for (rev in listOf(false, true)) {
                                 val pat = if (rev) bytes.reversed() else bytes
                                 var i = 0
-                                while (i + 6 <= value.size) {
+                                while (i + 6 <= minOf(value.size, 4096)) {
                                     var ok = true
                                     for (j in 0 until 6) {
                                         if (value[i + j] != pat[j]) { ok = false; break }
@@ -146,6 +159,8 @@ object DeviceProbe {
     @Volatile private var bondedCacheAtMs = 0L
     @Volatile private var bondedMacsCache: Set<String>? = null
     @Volatile private var bondedNamesCache: Set<String>? = null
+    @Volatile private var bondedFailAtMs = -10_000L
+    @Volatile private var bondedPatternsCache: List<Pair<String, List<Byte>>>? = null
 
     /** 配对快照 (MAC 集合, 名字集合)；30 秒内用缓存，过期同步刷新；查不到返回 null。 */
     private fun bondedSnapshot(): Pair<Set<String>, Set<String>>? {
@@ -164,10 +179,21 @@ object DeviceProbe {
             }
             // 刷新失败回退旧快照：旧版直接返回 null，判定侧把新配对耳机当
             // 未配对拦（配对后 30 秒内弹窗被误拦就是这么来的）
-            val stale = if (m2 != null && n2 != null) m2 to n2 else null
+            // 旧快照最大年龄 10 分钟：取消配对不许无限期沿用（v2.36）
+            val stale = if (m2 != null && n2 != null &&
+                now2 - bondedCacheAtMs < 600_000L) m2 to n2 else null
+            // 失败负缓存退避（审计修正）：旧版失败不记时间戳，
+            // 每次探针立刻重试 binder IPC
+            if (now2 - bondedFailAtMs < 5_000L) return stale
             return try {
-                val adapter = BluetoothAdapter.getDefaultAdapter() ?: return stale
-                val bonded = adapter.bondedDevices ?: return stale
+                val adapter = BluetoothAdapter.getDefaultAdapter() ?: run {
+                    bondedFailAtMs = now2
+                    return stale
+                }
+                val bonded = adapter.bondedDevices ?: run {
+                    bondedFailAtMs = now2
+                    return stale
+                }
                 val newMacs = HashSet<String>()
                 val newNames = HashSet<String>()
                 for (dev in bonded) {
@@ -182,9 +208,14 @@ object DeviceProbe {
                 }
                 bondedMacsCache = newMacs
                 bondedNamesCache = newNames
+                bondedPatternsCache = newMacs.mapNotNull { bm ->
+                    val bytes = bm.split(':').mapNotNull { it.toIntOrNull(16)?.toByte() }
+                    if (bytes.size == 6) bm to bytes else null
+                }
                 bondedCacheAtMs = now2
                 newMacs to newNames
             } catch (_: Throwable) {
+                bondedFailAtMs = now2
                 stale
             }
         }

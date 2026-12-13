@@ -21,7 +21,7 @@ LSPosed（Zygote）模块，过滤小米耳机「妙享连接」发现弹窗：�
 
 ### 环境要求
 
-- Android 16 / 澎湃 OS 3、Android 17 / 澎湃 OS 4（均实测）。框架需支持 libxposed API 102 与 Android 17（如 LSPosed 2.x / Vector 2.1+）
+- Android 17 / 澎湃 OS 4（实测）；澎湃 OS 3 未实测，宿主类名对不上时对应功能降级不崩，诊断含各层安装计数。框架需支持 libxposed API 101+（如 LSPosed 2.x / Vector 2.1+）
 - KernelSU（或其它 Root 方案）+ LSPosed 2.x（libxposed API 101+）
 
 ### 使用
@@ -64,7 +64,7 @@ Package: `io.github.wang2035.miconnectfilter` (renamed from com.miconnect.filter
 
 ### Requirements
 
-- Android 16 / HyperOS 3 and Android 17 / HyperOS 4 (both tested). The framework must support libxposed API 102 on Android 17 (e.g. LSPosed 2.x / Vector 2.1+)
+- Android 17 / HyperOS 4 (tested); HyperOS 3 not yet tested — host class mismatches degrade gracefully, diagnostics include per-layer hook install counts. The framework must support libxposed API 101+ (e.g. LSPosed 2.x / Vector 2.1+)
 - KernelSU (or another root solution) + LSPosed 2.x (libxposed API 101+)
 
 ### Usage

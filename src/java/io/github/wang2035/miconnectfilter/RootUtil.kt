@@ -35,7 +35,8 @@ object RootUtil {
                             val n = r.read(buf)
                             if (n < 0) break
                             synchronized(sb) {
-                                if (sb.length < maxOutChars) sb.append(buf, 0, n)
+                                val room = maxOutChars - sb.length
+                                if (room > 0) sb.append(buf, 0, minOf(n, room))
                             }
                         }
                     }
@@ -43,16 +44,42 @@ object RootUtil {
             }
             reader.isDaemon = true
             reader.start()
-            val finished = p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
-            if (!finished) {
-                try { p.destroyForcibly() } catch (_: Throwable) {}
+            val finished = try {
+                p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                killTree(p)
+                throw e
             }
-            reader.join(2000)
+            if (!finished) killTree(p)
+            reader.join(if (finished) 2000 else 300) // 超时路径不多等孙进程管道
             val out = synchronized(sb) { sb.toString() }.trim()
             if (finished) p.exitValue() to out else -1 to out
         } catch (t: Throwable) {
             -1 to ""
         }
+    }
+
+    private fun killTree(p: Process) {
+        // Android Process 无 toHandle：反射拿 pid，shell 按父 pid 杀孙进程
+        try {
+            val pid = try {
+                p.javaClass.getMethod("pid").invoke(p) as? Number
+            } catch (_: Throwable) {
+                val f = p.javaClass.getDeclaredField("pid")
+                f.isAccessible = true
+                f.get(p) as? Number
+            }
+            if (pid != null) {
+                ProcessBuilder("sh", "-c",
+                    "for c in /proc/[0-9]*/stat; do " +
+                        "set -- \$(cat \$c 2>/dev/null); " +
+                        "if [ \$4 = ${pid.toLong()} ]; then kill -9 \$1 2>/dev/null; fi; done")
+                    .redirectErrorStream(true).start()
+                    .waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        } catch (_: Throwable) {}
+        try { p.destroyForcibly() } catch (_: Throwable) {}
     }
 
     fun getProp(key: String): String {
@@ -174,9 +201,17 @@ object ConfSync {
     fun effectiveBypassUntil(p: SharedPreferences): Long {
         val until = safeLong(p, "bypass_until", 0L)
         if (until == 0L) return 0L
-        if (until <= System.currentTimeMillis()) {
+        val now = System.currentTimeMillis()
+        if (until <= now) {
             p.edit().putLong("bypass_until", 0L).apply()
             return 0L
+        }
+        // 远期值钳制并回写（v2.36）：旧版每次同步重新钳成 now+5 分钟，
+        // 等于永久放行
+        val cap = now + 5L * 60 * 1000 + 30_000L
+        if (until > cap) {
+            p.edit().putLong("bypass_until", cap).apply()
+            return cap
         }
         return until
     }
@@ -250,6 +285,7 @@ object ConfSync {
      */
     @Volatile private var scopeRefreshAt: Long = 0L
     private val scopeLock = Any()
+    private val scopeSyncLock = Any()
 
     /** 后台刷新作用域勾选缓存（30 秒节流）；force 时立即刷。 */
     fun refreshScopeFromDb(ctx: Context, force: Boolean = false) {
@@ -267,6 +303,11 @@ object ConfSync {
      *  始终落 prefs scope_db_reason，诊断 scope 行直接带出，不再只有一个
      *  source=heartbeat 猜不到卡在哪（库不存在/无 sqlite3/查询失败）。 */
     fun refreshScopeFromDbSync(ctx: Context) {
+        // 整段单飞（审计修正）：并发刷新写同一拷贝库文件会撕裂
+        synchronized(scopeSyncLock) { refreshScopeFromDbSyncLocked(ctx) }
+    }
+
+    private fun refreshScopeFromDbSyncLocked(ctx: Context) {
         synchronized(scopeLock) { scopeRefreshAt = System.currentTimeMillis() }
         try {
             val (checked, reason) = readScopeFromDb(ctx.applicationContext)
@@ -333,6 +374,9 @@ object ConfSync {
             return null to "db-not-found err=${probe.err}"
         }
         val dbPath = probe.path
+        if (!dbPath.matches(Regex("[A-Za-z0-9_./-]+"))) {
+            return null to "db-path-invalid"
+        }
         try {
             prefs(ctx).edit().putString("scope_db_path", dbPath).apply()
         } catch (_: Throwable) {}
@@ -437,6 +481,12 @@ object ConfSync {
                     ScopeDbQuery.describe(mcols, scols)
             } finally {
                 try { db?.close() } catch (_: Throwable) {}
+                // 拷贝库查完删除，不长期留在 cache/files
+                try {
+                    dbFileOk.delete()
+                    java.io.File(dbFileOk.path + "-wal").delete()
+                    java.io.File(dbFileOk.path + "-shm").delete()
+                } catch (_: Throwable) {}
             }
         } catch (t: Throwable) {
             null to "${parsed.reason} decode/query-fail:${t.javaClass.simpleName}:${t.message}"
@@ -444,17 +494,22 @@ object ConfSync {
     }
 
     /** db 已勾选包集合；null=库读不到（来源非 db 或无缓存）。 */
-    fun scopeCheckedSet(ctx: Context): Set<String>? {
-        refreshScopeFromDb(ctx)
+    fun scopeCheckedSet(ctx: Context, refresh: Boolean = true): Set<String>? {
+        if (refresh) refreshScopeFromDb(ctx)
         val p = prefs(ctx)
         if (safeString(p, "scope_source", null) != "db") return null
+        // 缓存时效（v2.36）：超过 24 小时且刷新没成功视为未知，
+        // 取消勾选后不许靠旧缓存继续广播/重启
+        val at = safeLong(p, "scope_checked_at", 0L)
+        val age = System.currentTimeMillis() - at
+        if (at <= 0L || age < 0L || age > 24L * 3600 * 1000) return null
         val csv = safeString(p, "scope_checked_csv", null) ?: return null
         return csv.split(',').filter { it.isNotBlank() }.toSet()
     }
 
     /** db 判定：true 已勾选 / false 未勾选 / null 读不到（回退心跳）。 */
-    fun scopeChecked(ctx: Context, pkg: String): Boolean? =
-        scopeCheckedSet(ctx)?.let { pkg in it }
+    fun scopeChecked(ctx: Context, pkg: String, refresh: Boolean = true): Boolean? =
+        scopeCheckedSet(ctx, refresh)?.let { pkg in it }
 
     fun scopeSource(ctx: Context): String =
         safeString(prefs(ctx), "scope_source", null) ?: "unknown"
@@ -467,18 +522,21 @@ object ConfSync {
             else -> return false
         }
         val at = safeLong(prefs(ctx), key, 0L)
-        return at > 0L && System.currentTimeMillis() - at < 3L * 24 * 3600 * 1000
+        val age = System.currentTimeMillis() - at
+        return at > 0L && age in 0 until 24L * 3600 * 1000
     }
 
     /** 可选作用域是否启用：db 勾选为准，读不到回退心跳。未启用时模块侧
      *  不对它发广播、不重启它、不留残留。拉取回复是例外：它主动来拉说明
      *  已勾选且在运行，定向回给它（includeEarphone/includeSettings）。 */
-    fun optionalEnabled(ctx: Context, pkg: String): Boolean =
-        ScopeClassify.enabled(scopeChecked(ctx, pkg), heartbeatFresh(ctx, pkg))
+    fun optionalEnabled(ctx: Context, pkg: String, refresh: Boolean = true): Boolean =
+        ScopeClassify.enabled(scopeChecked(ctx, pkg, refresh), heartbeatFresh(ctx, pkg))
 
-    fun earphoneEnabled(ctx: Context): Boolean = optionalEnabled(ctx, Targets.EARPHONE)
+    fun earphoneEnabled(ctx: Context, refresh: Boolean = true): Boolean =
+        optionalEnabled(ctx, Targets.EARPHONE, refresh)
 
-    fun settingsEnabled(ctx: Context): Boolean = optionalEnabled(ctx, Targets.SETTINGS)
+    fun settingsEnabled(ctx: Context, refresh: Boolean = true): Boolean =
+        optionalEnabled(ctx, Targets.SETTINGS, refresh)
 
     /** 进程是否在运行（root ps 查进程名前缀，含子进程）。 */
     fun processRunning(pkg: String): Boolean {
@@ -496,17 +554,34 @@ object ConfSync {
         includeSettings: Boolean = false,
     ): List<String> {
         val out = Targets.PACKAGES.toMutableList()
-        if (includeEarphone || earphoneEnabled(ctx)) out.add(Targets.EARPHONE)
-        if (includeSettings || settingsEnabled(ctx)) out.add(Targets.SETTINGS)
+        // 广播路径只读缓存不触发 su 探库（审计修正）：电量回传频繁时
+        // 周期性 su 弹授权；刷新只在打开页面/诊断/重启时做
+        if (includeEarphone || earphoneEnabled(ctx, refresh = false)) out.add(Targets.EARPHONE)
+        if (includeSettings || settingsEnabled(ctx, refresh = false)) out.add(Targets.SETTINGS)
         return out
     }
+
+    private val bcSendLock = Any()
 
     fun sendConfigBroadcast(
         ctx: Context, force: Boolean = false, seq: Long = freshSeq(),
         includeEarphone: Boolean = false, includeSettings: Boolean = false,
+        snapshot: FilterConfig? = null,
+    ) {
+        // 发送串行化（审计修正）：并发时旧 seq 后发会被接收侧丢弃、
+        // 最新内容被去重吞掉
+        synchronized(bcSendLock) { sendConfigBroadcastLocked(
+            ctx, force, seq, includeEarphone, includeSettings, snapshot) }
+    }
+
+    private fun sendConfigBroadcastLocked(
+        ctx: Context, force: Boolean, seq: Long,
+        includeEarphone: Boolean, includeSettings: Boolean,
+        snapshot: FilterConfig?,
     ) {
         try {
-            val v = currentValues(ctx)
+            // 与文件通道同一份快照（v2.31），同 seq 内容不撕裂
+            val v = snapshot ?: currentValues(ctx)
             val wlCsv = v.whitelist.sorted().joinToString(",")
             val bgCsv = FilterConfig.renderBgMap(v.bgMap)
             val bgOptsCsv = BgOpt.renderMap(v.bgOpts)
@@ -517,7 +592,8 @@ object ConfSync {
             // 新起的进程有主动拉取 + 私有缓存兜底，不靠这波重复广播。
             // conn3 签名剔除时间戳（v2.25）：时间戳每刷新必变，带进去
             // 去重永不命中，接收侧每条 conn3 都触发全量同步广播
-            val sig = "${v.enabled}|$wlCsv|${v.bypassUntilMs}|${v.debug}|$bgCsv|$bgOptsCsv|${v.batterySync}|$battery3Csv|${v.batteryKeep}|${FilterConfig.conn3Sig(v.conn3)}"
+            val targets0 = configTargets(ctx, includeEarphone, includeSettings)
+            val sig = "${v.enabled}|$wlCsv|${v.bypassUntilMs}|${v.debug}|$bgCsv|$bgOptsCsv|${v.batterySync}|$battery3Csv|${v.batteryKeep}|${FilterConfig.conn3Sig(v.conn3)}|${targets0.joinToString(",")}"
             val nowMs = System.currentTimeMillis()
             // 去重判断与登记必须原子：并发 sync（电量回传线程/设置页操作/拉取回复）
             // 同时进来时，非原子判断会让两边都以为没发过，重复广播一轮。
@@ -531,7 +607,7 @@ object ConfSync {
                 }
             }
             if (!shouldSend) return
-            val targets = configTargets(ctx, includeEarphone, includeSettings)
+            val targets = targets0
             for (pkg in targets) {
                 val intent = Intent(ConfigBus.ACTION).apply {
                     setPackage(pkg)
@@ -548,7 +624,7 @@ object ConfSync {
                     putExtra("battery_keep", v.batteryKeep)
                     putExtra("seq", seq)
                 }
-                ctx.sendBroadcast(intent)
+                try { ctx.sendBroadcast(intent) } catch (_: Throwable) {}
             }
             val am = StringBuilder()
             for (pkg in targets) {
@@ -631,14 +707,32 @@ object ConfSync {
     private val syncCoalescer = SyncCoalescer()
 
     /** 异步同步：并发请求合并成至多两轮，不再每条回传新起线程堆在锁上。 */
-    fun syncAsync(ctx: Context, force: Boolean = false) {
+    @Volatile private var syncResultCb: ((Boolean) -> Unit)? = null
+
+    fun syncAsync(
+        ctx: Context, force: Boolean = false,
+        onResult: ((Boolean) -> Unit)? = null,
+    ) {
+        if (onResult != null) syncResultCb = onResult
         if (!syncCoalescer.offer(force)) return
         val appCtx = ctx.applicationContext ?: ctx
-        Thread {
-            do {
-                try { sync(appCtx, force = syncCoalescer.takeForce()) } catch (_: Throwable) {}
-            } while (syncCoalescer.finish())
-        }.apply { isDaemon = true; name = "mcf-sync" }.start()
+        try {
+            Thread {
+                var ok = false
+                do {
+                    try {
+                        ok = sync(appCtx, force = syncCoalescer.takeForce())
+                    } catch (_: Throwable) {
+                        ok = false
+                    }
+                } while (syncCoalescer.finish())
+                val cb = syncResultCb
+                syncResultCb = null
+                try { cb?.invoke(ok) } catch (_: Throwable) {}
+            }.apply { isDaemon = true; name = "mcf-sync" }.start()
+        } catch (_: Throwable) {
+            syncCoalescer.reset()
+        }
     }
 
     /** 双通道同步：文件（普通进程读）+ 广播（系统进程内存收）。
@@ -647,9 +741,15 @@ object ConfSync {
     fun sync(ctx: Context, force: Boolean = false, suTimeoutSec: Long = 20): Boolean =
         synchronized(syncLock) {
             val seq = freshSeq()
+            val snapshot = currentValues(ctx)
             val fileOk = try {
                 val tmp = File(ctx.cacheDir, "miconnectfilter.conf")
-                tmp.writeText(buildConf(ctx, seq))
+                tmp.writeText(FilterConfig.render(
+                    snapshot.enabled, snapshot.whitelist, snapshot.bypassUntilMs,
+                    snapshot.debug, snapshot.bgMap, snapshot.bgOpts,
+                    snapshot.batterySync, snapshot.battery3, snapshot.batteryKeep,
+                    seq, snapshot.conn3,
+                ))
                 val (code, _) = RootUtil.execSu(
                     "cp ${tmp.absolutePath} $CONF_PATH.new && chmod 644 $CONF_PATH.new && " +
                         "mv $CONF_PATH.new $CONF_PATH",
@@ -659,7 +759,7 @@ object ConfSync {
             } catch (_: Throwable) {
                 false
             }
-            sendConfigBroadcast(ctx, force, seq)
+            sendConfigBroadcast(ctx, force, seq, snapshot = snapshot)
             fileOk
         }
 }
@@ -671,6 +771,7 @@ object ConfSync {
  */
 object BatteryStore {
     private const val KEY3 = "battery3_map"
+    private val lock = Any()
 
     /** key 形式 MAC -> "左,右,盒"。 */
     fun map3(ctx: Context): Map<String, String> =
@@ -679,15 +780,20 @@ object BatteryStore {
         )
 
     /** 写入一台设备的最新三值；值没变返回 false。 */
-    fun update3(ctx: Context, mac: String, tripleCsv: String): Boolean {
+    fun update3(ctx: Context, mac: String, tripleCsv: String): Boolean =
+        synchronized(lock) { update3Locked(ctx, mac, tripleCsv) }
+
+    private fun update3Locked(ctx: Context, mac: String, tripleCsv: String): Boolean {
         val key = MacUtil.keyOf(mac) ?: return false
         val parsed = FilterConfig.parseBattery3Map("$key:$tripleCsv")
         val norm = parsed[key] ?: return false
         val p = ConfSync.prefs(ctx)
-        val cur = FilterConfig.parseBattery3Map(p.getString(KEY3, "") ?: "")
+        val cur = FilterConfig.parseBattery3Map(ConfSync.safeString(p, KEY3, "") ?: "")
         if (cur[key] == norm) return false
         val next = LinkedHashMap(cur)
+        next.remove(key)
         next[key] = norm
+        while (next.size > 32) next.remove(next.keys.first())
         // commit 同步落盘：apply 是异步刷盘，应用进程被系统杀掉时可能没刷出去，
         // 落盘里就一直留着旧三值（如 95,95,90），之后每次同步都把进程回滚
         p.edit().putString(KEY3, FilterConfig.renderBattery3Map(next)).commit()
@@ -703,6 +809,7 @@ object BatteryStore {
  */
 object ConnStore {
     private const val KEY = "conn3_map"
+    private val lock = Any()
 
     fun map(ctx: Context): Map<String, String> =
         FilterConfig.parseConn3Map(
@@ -710,15 +817,22 @@ object ConnStore {
         )
 
     /** 写入一台设备的最新连接态（"左,右,盒,时间戳"）；旧时间戳不覆盖新状态。 */
-    fun update(ctx: Context, mac: String, connCsv: String): Boolean {
+    fun update(ctx: Context, mac: String, connCsv: String): Boolean =
+        synchronized(lock) { updateLocked(ctx, mac, connCsv) }
+
+    private fun updateLocked(ctx: Context, mac: String, connCsv: String): Boolean {
         val key = MacUtil.keyOf(mac) ?: return false
         val st = FilterConfig.parseConnState(connCsv) ?: return false
+        // 远期 ts 不落盘（v2.31 时钟跳变），防压住正常新记录
+        if (st.tsMs - System.currentTimeMillis() > 60_000L) return false
         val p = ConfSync.prefs(ctx)
-        val cur = FilterConfig.parseConn3Map(p.getString(KEY, "") ?: "")
+        val cur = FilterConfig.parseConn3Map(ConfSync.safeString(p, KEY, "") ?: "")
         val curTs = cur[key]?.let { FilterConfig.parseConnState(it)?.tsMs } ?: -1L
         if (st.tsMs <= curTs) return false
         val next = LinkedHashMap(cur)
+        next.remove(key)
         next[key] = FilterConfig.renderConnState(st)
+        while (next.size > 32) next.remove(next.keys.first())
         p.edit().putString(KEY, FilterConfig.renderConn3Map(next)).commit()
         return true
     }
@@ -767,6 +881,17 @@ object DeviceNames {
  */
 object BgStore {
     const val ALL = "all"
+    private val lock = Any()
+
+    /** 原子落盘（v2.31）：临时文件+rename，BgProvider 并发读不撕裂。 */
+    private fun atomicWrite(dst: File, write: (File) -> Unit) {
+        val tmp = File(dst.parentFile, dst.name + ".tmp")
+        write(tmp)
+        if (!tmp.renameTo(dst)) {
+            tmp.copyTo(dst, overwrite = true)
+            tmp.delete()
+        }
+    }
     private const val LEGACY_FILE = "popup_bg.img"
     private val KEY_OK = Regex("^[A-Za-z0-9_]+$")
 
@@ -850,8 +975,11 @@ object BgStore {
     }
 
     /** 保存图片字节并递增该 key 的版本号。返回新版本号。 */
-    fun save(ctx: Context, key: String, bytes: ByteArray, mime: String): Long {
-        fileFor(ctx, key).writeBytes(bytes)
+    fun save(ctx: Context, key: String, bytes: ByteArray, mime: String): Long =
+        synchronized(lock) { saveLocked(ctx, key, bytes, mime) }
+
+    private fun saveLocked(ctx: Context, key: String, bytes: ByteArray, mime: String): Long {
+        atomicWrite(fileFor(ctx, key)) { it.writeBytes(bytes) }
         try { posterFile(ctx, key).delete() } catch (_: Throwable) {}
         try { legacyPosterFile(ctx, key).delete() } catch (_: Throwable) {}
         val p = ConfSync.prefs(ctx)
@@ -862,8 +990,11 @@ object BgStore {
     }
 
     /** 从文件存背景（大帧包流式落盘用，不经内存整包）；记账与 save 一致。 */
-    fun saveFile(ctx: Context, key: String, src: File, mime: String): Long {
-        src.copyTo(fileFor(ctx, key), overwrite = true)
+    fun saveFile(ctx: Context, key: String, src: File, mime: String): Long =
+        synchronized(lock) { saveFileLocked(ctx, key, src, mime) }
+
+    private fun saveFileLocked(ctx: Context, key: String, src: File, mime: String): Long {
+        atomicWrite(fileFor(ctx, key)) { src.copyTo(it, overwrite = true) }
         try { posterFile(ctx, key).delete() } catch (_: Throwable) {}
         try { legacyPosterFile(ctx, key).delete() } catch (_: Throwable) {}
         val p = ConfSync.prefs(ctx)
@@ -874,7 +1005,10 @@ object BgStore {
     }
 
     /** 清除某 key 的背景：删文件、递增版本号（hook 收到新版本后拉不到图，自然不显示）。 */
-    fun clear(ctx: Context, key: String): Long {
+    fun clear(ctx: Context, key: String): Long =
+        synchronized(lock) { clearLocked(ctx, key) }
+
+    private fun clearLocked(ctx: Context, key: String): Long {
         try { fileFor(ctx, key).delete() } catch (_: Throwable) {}
         try { posterFile(ctx, key).delete() } catch (_: Throwable) {}
         try { legacyPosterFile(ctx, key).delete() } catch (_: Throwable) {}
@@ -886,7 +1020,10 @@ object BgStore {
     }
 
     /** 把背景从一组 key 搬到另一组 key（文件/海报/帧信息一起搬；播放设置由调用方随后写入新 key）。 */
-    fun move(ctx: Context, fromKeys: List<String>, toKeys: List<String>) {
+    fun move(ctx: Context, fromKeys: List<String>, toKeys: List<String>) =
+        synchronized(lock) { moveLocked(ctx, fromKeys, toKeys) }
+
+    private fun moveLocked(ctx: Context, fromKeys: List<String>, toKeys: List<String>) {
         val src = fromKeys.firstOrNull { exists(ctx, it) } ?: return
         val mime = mimeFor(ctx, src) ?: "application/octet-stream"
         val frames = frameInfo(ctx, src)
@@ -894,7 +1031,7 @@ object BgStore {
         val hasPoster = posterSrc.exists()
         for (k in toKeys) {
             if (k == src) continue
-            fileFor(ctx, src).copyTo(fileFor(ctx, k), overwrite = true)
+            atomicWrite(fileFor(ctx, k)) { fileFor(ctx, src).copyTo(it, overwrite = true) }
             val p = ConfSync.prefs(ctx)
             val v = ConfSync.safeLong(p, "bg_ver_$k", 0L) + 1
             p.edit().putString("bg_mime_$k", mime).putLong("bg_ver_$k", v)
@@ -908,7 +1045,7 @@ object BgStore {
             }
         }
         for (k in fromKeys) {
-            if (k !in toKeys) clear(ctx, k)
+            if (k !in toKeys) clearLocked(ctx, k)
         }
     }
 

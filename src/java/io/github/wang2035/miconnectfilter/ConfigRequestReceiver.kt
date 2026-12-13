@@ -12,6 +12,7 @@ class ConfigRequestReceiver : BroadcastReceiver() {
         /** 同一请求方 5 秒内只回一次：拉取回复走 force 广播（不被去重吞），
          *  没有节流的话任意应用刷 CONFIG_REQUEST 就能刷出广播风暴。 */
         private val lastReplyAt = ConcurrentHashMap<String, Long>()
+        @Volatile private var lastGlobalReplyAt = 0L
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -22,12 +23,27 @@ class ConfigRequestReceiver : BroadcastReceiver() {
             // 发送方 UID 校验：目标进程直接认；用户自行加进作用域的应用（如设置）
             // 认「自报包名与真实 UID 一致」，冒充别的包过不了
             val isTarget = SenderGuard.broadcastSenderOk(context, this, HookApps.PACKAGES)
-            if (!isTarget && !SenderGuard.broadcastSenderMatchesPackage(context, this, from)) return
+            if (!isTarget) {
+                // 非固定目标（v2.36）：自报包名一致不够，任意应用都能自报
+                // 自家包名。必须真在 LSPosed 勾选名单里才回配置，
+                // 否则能刷 force 广播+su 风暴并拿到电量/连接态
+                if (!SenderGuard.broadcastSenderMatchesPackage(context, this, from)) return
+                val checked = try {
+                    ConfSync.scopeCheckedSet(context, refresh = false)
+                } catch (_: Throwable) { null }
+                if (from == null || checked == null || from !in checked) return
+            }
             val key = from ?: "?"
             val now = System.currentTimeMillis()
             val last = lastReplyAt[key] ?: 0L
             if (now - last < 5_000L) return
+            if (!isTarget && now - lastGlobalReplyAt < 2_000L) return
             lastReplyAt[key] = now
+            lastGlobalReplyAt = now
+            if (lastReplyAt.size > 64) {
+                lastReplyAt.entries.removeIf { now - it.value > 60_000L }
+                if (lastReplyAt.size > 64) lastReplyAt.clear()
+            }
             Thread {
                 try {
                     // force：拉取回复不许被 10 秒去重吞掉——新起的进程正等这份配置，

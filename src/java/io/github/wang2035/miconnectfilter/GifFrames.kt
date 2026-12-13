@@ -7,7 +7,7 @@ package io.github.wang2035.miconnectfilter
  * 作卡片 background 时帧推进还依赖可见性回调转发（v1.23 起反复踩坑）。
  * 自己解出帧序后，循环/播一次停/往返、0.5–2 倍速都由 [GifTimeline] 精确控制。
  */
-class GifFrame(val pixels: IntArray, val width: Int, val height: Int, val delayMs: Int)
+class GifFrame(val pixels: IntArray, val width: Int, val height: Int, var delayMs: Int)
 
 object GifDecoder {
 
@@ -154,7 +154,6 @@ object GifDecoder {
         var snapshot: IntArray? = null
         val frames = ArrayList<GifFrame>()
         var frameIndex = 0
-        var carryDelay = 0
 
         while (r.pos < bytes.size) {
             when (r.u8()) {
@@ -231,12 +230,13 @@ object GifDecoder {
                             GifFrame(
                                 scaleDown(canvas.copyOf(), w, h, maxDim),
                                 scaledDim(w, maxDim, w, h), scaledDim(h, maxDim, w, h),
-                                delay + carryDelay,
+                                delay,
                             ),
                         )
-                        carryDelay = 0
                     } else {
-                        carryDelay += delay
+                        // 被抽帧时长并入前一保留帧（审计修正：旧版并入后一帧，
+                        // 首帧少播、尾部 carry 丢失、总时长变短）
+                        frames.lastOrNull()?.let { it.delayMs += delay }
                     }
                     frameIndex++
                     when (gce.disposal) {
@@ -459,10 +459,11 @@ class GifTimeline(delaysMs: IntArray, val mode: Int) {
         val total = seqFrames.size
         val maxSteps = if (mode == BgOpt.MODE_ONCE) total - slot else total
         val out = ArrayList<Int>(minOf(count, maxSteps))
+        val seen = HashSet<Int>()
         var steps = 0
         while (out.size < count && steps < maxSteps) {
             val f = seqFrames[slot]
-            if (out.isEmpty() || out[out.size - 1] != f) out.add(f)
+            if (seen.add(f)) out.add(f)
             slot = (slot + 1) % total
             steps++
         }

@@ -18,17 +18,22 @@ import java.util.concurrent.ConcurrentHashMap
  * 整体坏了）才放行，避免把合法通道掐死。
  */
 object SenderGuard {
-    private val uidCache = ConcurrentHashMap<String, Int>()
+    private val uidCache = ConcurrentHashMap<String, Pair<Int, Long>>()
 
-    /** 包名 -> UID，成功结果缓存（包的 UID 装好后不变）；解析不到返回 null 且不缓存，下次重试。 */
+    /** 包名 -> UID，缓存 10 分钟（审计修正：目标重装换 UID 后旧缓存
+     *  会把合法发送方拒到进程重启、旧 UID 被复用则继承信任）；
+     *  解析不到返回 null 且不缓存，下次重试。 */
     fun uidOf(ctx: Context, pkg: String): Int? {
-        uidCache[pkg]?.let { return it }
+        val now = System.currentTimeMillis()
+        uidCache[pkg]?.let { (uid, at) ->
+            if (now - at < 600_000L) return uid
+        }
         val uid = try {
             ctx.packageManager.getPackageUid(pkg, 0)
         } catch (_: Throwable) {
             return null
         }
-        uidCache[pkg] = uid
+        uidCache[pkg] = uid to now
         return uid
     }
 

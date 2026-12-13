@@ -251,6 +251,12 @@ fun main() {
     check("effmask diff triple no reuse",
         FusionBatteryFill.effectiveMask(0, 0b011, 100L, false) == 0)
     check("effmask none", FusionBatteryFill.effectiveMask(0, 0, 0L, true) == 0)
+    // v2.27 开盖刷新：权威态全真实时不复用旧 mask（真实三值与补值
+    // 三值数值相同，复用会把真实槽继续标「断」）
+    check("effmask auth all real no reuse",
+        FusionBatteryFill.effectiveMask(0, 0b011, 100L, true, authAllReal = true) == 0)
+    check("effmask auth all real own fill suppressed",
+        FusionBatteryFill.effectiveMask(0b011, 0b011, 100L, true, authAllReal = true) == 0)
     // 闸门跨类型不插队：disc 排队时 triple 即使过窗口也排队同批 drain
     val gate2 = BatteryBcGate(5_000L)
     check("gate2 first triple", gate2.offerTriple("AA", "60,65,90", 0L) == "60,65,90")
@@ -483,9 +489,9 @@ fun main() {
         ) == listOf("com.mi.earphone", "com.xiaomi.bluetooth"))
     check("restart list none checked empty",
         ScopeClassify.restartList(emptySet(), HookApps.PACKAGES).isEmpty())
-    check("restart list db unreadable falls back all six",
-        ScopeClassify.restartList(null, HookApps.PACKAGES) == HookApps.PACKAGES.sorted() &&
-            HookApps.PACKAGES.size == 6)
+    check("restart list db unreadable falls back mandatory four",
+        ScopeClassify.restartList(null, HookApps.PACKAGES) ==
+            Targets.PACKAGES.sorted() && HookApps.PACKAGES.size == 6)
 
     // ---- 作用域库 root 输出解析（v2.11）：sqlite 直查/base64 回传/库不存在 ----
     val scopeSqlite = ScopeDbParse.parse(
@@ -571,6 +577,22 @@ fun main() {
     check("auth partial overrides stale metadata",
         ConnAuthority.mergeSix(listOf(100, 95, 100, 0, 0, 0), authPartial, nowT).first ==
             listOf(-1, -1, 100, 0, 0, 0))
+    // v2.27 开盖刷新：本地真实槽优先（详情文本/融合 power 先变真实、
+    // 权威态滞后仍部分连接时不压回 -1）；本地无效槽仍用权威值
+    val (mergedLocalReal, srcLocalReal) = ConnAuthority.mergeSix(
+        listOf(95, 100, 100, 0, 1, 0), authPartial, nowT, localRealWins = true)
+    check("auth partial local real wins lid open",
+        mergedLocalReal == listOf(95, 100, 100, 0, 1, 0) &&
+            srcLocalReal == "auth-partial+local-real")
+    check("auth partial local invalid uses auth",
+        ConnAuthority.mergeSix(listOf(-1, -1, -1, 0, 0, 0), authPartial, nowT,
+            localRealWins = true).first == listOf(-1, -1, 100, 0, 0, 0))
+    // 开盖后本地全真实 + 权威滞后部分：详情判定不补不标（真实让位）
+    check("settings detail lid open local real untouched",
+        SettingsBattery.detailTexts(
+            mergedLocalReal, Triple(100, 100, 100), whitelisted = true,
+            batterySync = true, connected = true, batteryKeep = false,
+            localSix = listOf(95, 100, 100, 0, 1, 0)).first == null)
     // 右耳连左盒断 + keep 关：详情页补左/盒、右真实不标断
     val (textsPartial, _) = SettingsBattery.detailTexts(
         mergedPartial, Triple(100, 100, 100), whitelisted = true, batterySync = true,
@@ -594,6 +616,17 @@ fun main() {
             whitelisted = true, batterySync = true,
             connected = false, batteryKeep = true).first ==
             listOf("100%断", "100%断", "100%断"))
+    // v2.34 关盖跃迁：本地全真实→部分连接是关盖证据，权威滞后
+    // 全真实不许定格；开盖方向（部分→全真实）与全断联不触发
+    check("local close transition lid close",
+        ConnAuthority.localRealMask(listOf(-1, 100, -1, 0, 0, 0)) == 0b010 &&
+            ConnAuthority.localCloseTransition(0b111, 0b010) &&
+            ConnAuthority.localCloseTransition(0b111, 0b110))
+    check("local close transition not lid open or full disconnect",
+        !ConnAuthority.localCloseTransition(0b010, 0b111) &&
+            !ConnAuthority.localCloseTransition(0b111, 0) &&
+            !ConnAuthority.localCloseTransition(null, 0b010) &&
+            !ConnAuthority.localCloseTransition(0b111, 0b111))
     // 过期回退本地判定
     val authStale = ConnState(-1, 100, -1, nowT - ConnAuthority.MAX_AGE_MS - 1)
     val (mergedStale, srcStale) = ConnAuthority.mergeSix(
@@ -610,9 +643,9 @@ fun main() {
             FilterConfig.parseConn3Map(FilterConfig.renderConn3Map(connMap)) == connMap)
     check("conn3 merge newer wins",
         FilterConfig.mergeConn3(
-            mapOf("00BB431CF9EC" to "-1,100,-1,$nowT"),
-            mapOf("00BB431CF9EC" to "-1,-1,-1,${nowT - 5000}"),
-        )["00BB431CF9EC"] == "-1,100,-1,$nowT")
+            mapOf("00BB431CF9EC" to "-1,100,-1,${System.currentTimeMillis()}"),
+            mapOf("00BB431CF9EC" to "-1,-1,-1,${System.currentTimeMillis() - 5000}"),
+        )["00BB431CF9EC"]?.startsWith("-1,100,-1,") == true)
 
     // ---- keep 开关四处一致（v2.11 审计）：全断联 keep 关各处不补/不拦，
     //      keep 开各处保留；部分连接缺位不受 keep 影响 ----
@@ -761,6 +794,27 @@ fun main() {
             seenMask = FusionBatteryFill.SLOT_RIGHT,
         )
         check("seen settings detail unseen not filled", texts == null)
+        // v2.26 开盖刷新：权威态全真实、本地文本停在「-」→ 写真实值不标断
+        check("settings detail auth real refresh after lid reopen",
+            SettingsBattery.detailTexts(
+                listOf(80, 100, 95, 0, 0, 0), kept, true, true,
+                connected = true, batteryKeep = false,
+                localSix = listOf(-1, -1, 95, 0, 0, 0),
+            ).first == listOf("100%", null, "80%"))
+        // 本地已是真实值：不碰
+        check("settings detail auth real local already real untouched",
+            SettingsBattery.detailTexts(
+                listOf(80, 100, 95, 0, 0, 0), kept, true, true,
+                connected = true, batteryKeep = false,
+                localSix = listOf(80, 100, 95, 0, 0, 0),
+            ).first == null)
+        // 部分真实+部分补：真实槽刷新、断开槽标断
+        check("settings detail auth real plus fill mixed",
+            SettingsBattery.detailTexts(
+                listOf(-1, 100, 95, 0, 0, 0), kept, true, true,
+                connected = true, batteryKeep = false,
+                localSix = listOf(-1, -1, 95, 0, 0, 0),
+            ).first == listOf("100%", null, "80%断"))
         // 会话累积：全断联→单耳连重置；连接中累积；全断联保留
         val prevNone = ConnState(-1, -1, -1, 1000, seenMask = 0b111)
         check("seen session reset on connect after full disconnect",
@@ -776,13 +830,24 @@ fun main() {
         check("seen session first connect no prev",
             ConnAuthority.nextSeen(null, FusionBatteryFill.SLOT_LEFT) ==
                 FusionBatteryFill.SLOT_LEFT)
+        // v2.33：进程重启后缓存 prev（seen=7、ts 早于进程启动）不继承，
+        // 单耳连接 seen 只认当前真实槽；同进程内 prev 照常累积
+        val prevCached = ConnState(100, 100, 100, 1000, seenMask = 0b111)
+        check("seen cached prev before process start resets",
+            ConnAuthority.nextSeen(prevCached, FusionBatteryFill.SLOT_RIGHT,
+                sessionStartMs = 2000) == FusionBatteryFill.SLOT_RIGHT)
+        check("seen prev after process start accumulates",
+            ConnAuthority.nextSeen(prevCached, FusionBatteryFill.SLOT_RIGHT,
+                sessionStartMs = 500) == 0b111)
+        check("seen full disconnect after restart keeps prev seen for keep",
+            ConnAuthority.nextSeen(prevCached, 0, sessionStartMs = 2000) == 0b111)
         // conn3 格式：5 段往返、4 段旧格式默认全见过
         val st = FilterConfig.parseConnState("-1,95,-1,12345,4")
         check("seen conn3 parse 5 fields",
             st != null && st.seenMask == 4 && st.right == 95)
         check("seen conn3 render roundtrip",
             st != null && FilterConfig.parseConnState(
-                FilterConfig.renderConnState(st)) == st)
+                FilterConfig.renderConnState(st))?.copy(chargeKnown = false) == st)
         val old = FilterConfig.parseConnState("-1,95,-1,12345")
         check("seen conn3 old format defaults all seen",
             old != null && old.seenMask == 0b111)
@@ -823,6 +888,49 @@ fun main() {
     check("conn3 sig ignores ts", sigA == sigB)
     check("conn3 sig slot change differs", sigA != sigC)
     check("conn3 sig seen change differs", sigA != sigD)
+    // v2.30 充电掩码：6 段往返、旧格式默认 0、签名认充电变化
+    val stC = FilterConfig.parseConnState("100,100,95,12345,7,4")
+    check("charge conn3 parse 6 fields",
+        stC != null && stC.chargeMask == 4 && stC.seenMask == 7)
+    check("charge conn3 render roundtrip",
+        stC != null && FilterConfig.parseConnState(
+            FilterConfig.renderConnState(stC)) == stC)
+    check("charge conn3 old format defaults zero",
+        FilterConfig.parseConnState("-1,95,-1,12345,4")?.chargeMask == 0)
+    check("conn3 sig charge change differs",
+        FilterConfig.conn3Sig(mapOf("A090B5DB480D" to "-1,95,-1,1000,4,4")) != sigA)
+    // 开盖权威全真实+右耳充电、本地全无效充电位 0：合并带回充电位
+    val authCharge = ConnState(100, 100, 95, nowT - 1_000, 0b111, chargeMask = 0b100)
+    check("charge merge auth real carries charging",
+        ConnAuthority.mergeSix(listOf(-1, -1, -1, 0, 0, 0), authCharge, nowT).first ==
+            listOf(95, 100, 100, 0, 0, 1))
+    // 权威断开槽不伪造充电、本地残留充电位清掉
+    val authPartCharge = ConnState(-1, 100, -1, nowT - 1_000, 0b111, chargeMask = 0b100)
+    check("charge merge disconnected slot zero",
+        ConnAuthority.mergeSix(listOf(95, 100, 100, 1, 1, 0), authPartCharge, nowT).first ==
+            listOf(-1, -1, 100, 0, 0, 1))
+    // localRealWins 本地真实槽保留本地充电位
+    check("charge merge local real keeps local charging",
+        ConnAuthority.mergeSix(listOf(95, 100, 100, 0, 1, 0), authPartCharge, nowT,
+            localRealWins = true).first == listOf(95, 100, 100, 0, 1, 1))
+    // v2.35 卡帖源充电未知保留上一掩码（diag_12：缓存写入 228 左充
+    // mask=2，卡帖 100,100,100 抹 bit7 上报 0 覆盖，下发恒 0）
+    val prevCharge = ConnState(100, 100, 100, nowT - 1_000, 0b111, chargeMask = 0b010)
+    check("charge unknown source keeps prev mask",
+        ConnAuthority.nextChargeMask(prevCharge, 0b111, 0, chargeKnown = false) == 0b010)
+    check("charge unknown source clears disconnected slot",
+        ConnAuthority.nextChargeMask(prevCharge, 0b100, 0, chargeKnown = false) == 0)
+    check("charge known source overrides prev mask",
+        ConnAuthority.nextChargeMask(prevCharge, 0b111, 0, chargeKnown = true) == 0 &&
+            ConnAuthority.nextChargeMask(prevCharge, 0b111, 0b101, chargeKnown = true) == 0b101)
+    check("charge unknown no prev zero",
+        ConnAuthority.nextChargeMask(null, 0b111, 0, chargeKnown = false) == 0)
+    // 合并真实槽充电取或：权威掩码被擦 0、本地真实槽充电不抹；
+    // 本地无效槽残留充电位不复活（上一条 old format 用例覆盖）
+    val authChargeErased = ConnState(100, 100, 95, nowT - 1_000, 0b111, chargeMask = 0)
+    check("charge merge local real charging survives erased auth mask",
+        ConnAuthority.mergeSix(listOf(95, 100, 100, 0, 1, 0), authChargeErased, nowT).first ==
+            listOf(95, 100, 100, 0, 1, 0))
     // 诊断节流：全局最小间隔挡原因乒乓，同原因 60 秒，force 绕同原因不绕全局
     val dg = DiagGate(minIntervalMs = 2_000L, sameReasonMs = 60_000L)
     check("diag first sends", dg.offer("a", 0L))
@@ -855,6 +963,91 @@ fun main() {
         BgBudget.evictKeys(linkedMapOf("a" to 100L, "b" to 100L, "c" to 100L), 150L, "c") == listOf("a", "b"))
     check("evictKeys under cap none",
         BgBudget.evictKeys(linkedMapOf("a" to 10L), 150L, "a").isEmpty())
+    // v2.32 播放优先预算：2 张背景一播一闲，播放的不再被均分砍半
+    check("budget playing gets bulk with idle prewarmed",
+        BgBudget.instanceBudgetPx(2, 1, selfPlaying = true) == 27_000_000L)
+    check("budget idle shrinks while other plays",
+        BgBudget.instanceBudgetPx(2, 1, selfPlaying = false) == 3_000_000L)
+    check("budget none playing splits evenly",
+        BgBudget.instanceBudgetPx(2, 0, selfPlaying = false) == 15_000_000L)
+    check("budget single playing full",
+        BgBudget.instanceBudgetPx(1, 1, selfPlaying = true) == 30_000_000L)
+    check("budget playing floor with many idle",
+        BgBudget.instanceBudgetPx(6, 1, selfPlaying = true) == 21_000_000L)
+    check("budget total cap many idle",
+        BgBudget.instanceBudgetPx(10, 1, true) + 9 * BgBudget.instanceBudgetPx(10, 1, false) <= 30_000_000L)
+    check("budget two playing split pool",
+        BgBudget.instanceBudgetPx(2, 2, true) == 15_000_000L)
+    check("budget two playing two idle total cap",
+        2 * BgBudget.instanceBudgetPx(4, 2, true) + 2 * BgBudget.instanceBudgetPx(4, 2, false) <= 30_000_000L)
+
+    // v2.28 标记区分：自己写过的纯百分比被读回当真实（合并全真实）
+    // 但权威态该槽断开时，必须重新标「断」，真实槽不标
+    check("detail suspect own-text remark",
+        SettingsBattery.detailTexts(listOf(95, 100, 100, 0, 0, 0), Triple(100, 100, 95),
+            whitelisted = true, batterySync = true, connected = true,
+            batteryKeep = false, seenMask = 0b111,
+            localSix = listOf(95, 100, 100, 0, 0, 0),
+            authRealMask = 0b011).first == listOf(null, "100%断", null))
+    check("detail auth full plain refresh only auth slots",
+        SettingsBattery.detailTexts(listOf(95, 100, 100, 0, 0, 0), Triple(100, 100, 95),
+            whitelisted = true, batterySync = true, connected = true,
+            batteryKeep = false, seenMask = 0b111,
+            localSix = listOf(-1, -1, -1, 0, 0, 0),
+            authRealMask = 0b111).first == listOf("100%", "100%", "95%"))
+    check("detail suspect unseen dash",
+        SettingsBattery.detailTexts(listOf(95, 100, 100, 0, 0, 0), Triple(100, 100, 95),
+            whitelisted = true, batterySync = true, connected = true,
+            batteryKeep = false, seenMask = 0b011,
+            localSix = listOf(95, 100, 100, 0, 0, 0),
+            authRealMask = 0b011).first == listOf(null, "-", null))
+    check("sanitize filled local drops own fill",
+        FusionBatteryFill.sanitizeFilledLocal(
+            listOf(95, 100, 100, 0, 1, 0), listOf(95, 100, 100, 0, 0, 0), 0b100) ==
+            listOf(95, 100, -1, 0, 1, 0))
+    check("sanitize filled local keeps different value",
+        FusionBatteryFill.sanitizeFilledLocal(
+            listOf(95, 100, 90, 0, 0, 0), listOf(95, 100, 100, 0, 0, 0), 0b100) ==
+            listOf(95, 100, 90, 0, 0, 0))
+
+    // ---- v2.31 全面检查 ----
+    check("fill all-disconnected keep off partial residual no fill",
+        FusionBatteryFill.fill(listOf(-1, 100, -1, 0, 0, 0), Triple(100, 100, 95),
+            whitelisted = true, batterySync = true, connected = false,
+            batteryKeep = false) == null)
+    check("fill all-disconnected keep on partial residual fills",
+        FusionBatteryFill.fill(listOf(-1, 100, -1, 0, 0, 0), Triple(100, 100, 95),
+            whitelisted = true, batterySync = true, connected = false,
+            batteryKeep = true)?.filledMask == 0b101)
+    check("sanitize stale sub kept",
+        FusionBatteryFill.sanitizeFilledLocal(
+            listOf(95, 100, 100, 0, 0, 0), listOf(95, 100, 100, 0, 0, 0), 0b100,
+            subAgeMs = 60_000L) == listOf(95, 100, 100, 0, 0, 0))
+    val nowT31 = System.currentTimeMillis()
+    check("conn future ts not fresh",
+        !ConnAuthority.fresh(ConnState(100, 100, 95, nowT31 + 3_600_000L), nowT31) &&
+            ConnAuthority.fresh(ConnState(100, 100, 95, nowT31), nowT31))
+    check("conn old format charge unknown keeps local charge",
+        ConnAuthority.mergeSix(listOf(-1, -1, -1, 1, 0, 0),
+            FilterConfig.parseConnState("100,100,95,$nowT31"), nowT31).first[3] == 1 &&
+            ConnAuthority.mergeSix(listOf(-1, -1, -1, 1, 0, 0),
+                FilterConfig.parseConnState("100,100,95,$nowT31,7,0"), nowT31).first[3] == 0)
+    check("conn 7 segments accepted seen includes real",
+        FilterConfig.parseConnState("100,-1,-1,$nowT31,0,0,99")?.seenMask == 0b010)
+    check("battery3 wrap rejected",
+        FilterConfig.parseBattery3Map("AABBCC112233:356,100,95").isEmpty() &&
+            FilterConfig.parseBattery3Map("AABBCC112233:228,100,95")
+                ["AABBCC112233"] == "100,100,95")
+    check("detail no kept still real refresh",
+        SettingsBattery.detailTexts(listOf(95, 100, 100, 0, 0, 0), null,
+            whitelisted = true, batterySync = true, connected = true,
+            batteryKeep = false, seenMask = 0b111,
+            localSix = listOf(-1, -1, -1, 0, 0, 0),
+            authRealMask = 0b111).first == listOf("100%", "100%", "95%"))
+    check("locate labels short parents no crash value range",
+        SettingsBattery.locateByLabels(
+            listOf("左", "999%", "x", "x", "右", "90%", "充电盒", "95%"),
+            listOf(1, 1, 2)) == listOf(null, 5, 7))
 
     println(if (failures == 0) "ALL TESTS PASSED" else "$failures FAILURES")
     if (failures > 0) kotlin.system.exitProcess(1)
