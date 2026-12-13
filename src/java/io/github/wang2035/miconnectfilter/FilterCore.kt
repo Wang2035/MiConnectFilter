@@ -226,10 +226,30 @@ data class FilterConfig(
     fun bgOptFor(key: String): BgOpt = bgOpts[key] ?: BgOpt.DEFAULT
 
     /** 候选 key 顺序：专属在前、"all" 兜底。专属图被删/拉不到时 hook 按序回退。 */
-    fun bgKeysFor(mac: String?): List<String> {
+    fun bgKeysFor(mac: String?): List<String> = bgKeysFor(mac, emptyList())
+
+    /**
+     * 背景选图：单台优先、未命中才用全部设备（all）。
+     * 弹窗 DEVICE 现在常是 BLE 广播地址，经典地址在地址表（allMacs）里，
+     * 只认 mac 会让单台背景永远对不上（v2.23 修）：mac 与 extraMacs
+     * 任一命中单台 key 即选单台。
+     */
+    fun bgKeysFor(mac: String?, extraMacs: List<String>): List<String> {
         val out = ArrayList<String>(2)
-        val k = MacUtil.keyOf(mac)
-        if (k != null && bgMap.containsKey(k)) out.add(k)
+        val candidates = ArrayList<String>()
+        MacUtil.keyOf(mac)?.let { candidates.add(it) }
+        for (m in extraMacs) MacUtil.keyOf(m)?.let { if (it !in candidates) candidates.add(it) }
+        for (k in candidates) if (bgMap.containsKey(k)) { out.add(k); break }
+        if (out.isEmpty()) {
+            // BLE 广播地址变体：首字节与经典地址差 0x40（如 A0:… ↔ E0:…，
+            // v2.24 实锤第二次弹窗 DEVICE 变 E0、地址表没跟到窗口层，
+            // 单台背景对不上）。候选逐个翻 0x40 再对单台 key。
+            for (k in candidates) {
+                val first = k.substring(0, 2).toIntOrNull(16) ?: continue
+                val variant = "%02X".format(first xor 0x40) + k.substring(2)
+                if (bgMap.containsKey(variant)) { out.add(variant); break }
+            }
+        }
         if (bgMap.containsKey(BG_ALL_KEY)) out.add(BG_ALL_KEY)
         return out
     }

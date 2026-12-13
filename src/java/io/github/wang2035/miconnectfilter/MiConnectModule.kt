@@ -136,19 +136,22 @@ class MiConnectModule : XposedModule() {
     private val bgBundleVer = HashMap<String, Long>()
     @Volatile private var pendingBgRoot: WeakReference<View>? = null
     @Volatile private var pendingBgMac: String? = null
+    @Volatile private var pendingBgExtraMacs: List<String> = emptyList()
     @Volatile private var pendingBgCtx: Context? = null
     @Volatile private var lastBgRoot: WeakReference<View>? = null
     @Volatile private var lastBgMac: String? = null
+    /** 最近一次弹窗的地址表：窗口层兜底/异步回调只有 mac 时靠它认单台背景（v2.24）。 */
+    @Volatile private var lastBgExtraMacs: List<String> = emptyList()
     /** 已贴好背景的窗口根 -> "key:ver"，防重复贴、版本变了重贴。 */
     private val bgRootTokens: MutableMap<View, String> =
         Collections.synchronizedMap(WeakHashMap())
     private val cardBgTokens: MutableMap<View, String> =
         Collections.synchronizedMap(WeakHashMap())
 
-    private fun applyPopupBackground(activity: Activity, mac: String?) {
+    private fun applyPopupBackground(activity: Activity, probe: Probe) {
         try {
             val root = activity.window?.decorView ?: return
-            decorateRoot(root, mac, activity.applicationContext)
+            decorateRoot(root, probe.mac, activity.applicationContext, probe.allMacs + probe.macCandidates)
             applyFontColorForRoot(root)
         } catch (_: Throwable) {}
     }
@@ -205,13 +208,23 @@ class MiConnectModule : XposedModule() {
         }
     }
 
-    private fun decorateRoot(root: View, mac: String?, appCtx: Context) {
+    private fun decorateRoot(root: View, mac: String?, appCtx: Context, extraMacs: List<String> = emptyList()) {
         try {
+            refreshConfig()
             lastBgRoot = WeakReference(root)
             lastBgMac = mac
+            if (extraMacs.isNotEmpty()) lastBgExtraMacs = extraMacs
+            val bgKeys = config.bgKeysFor(mac, extraMacs)
+            val sel = when {
+                bgKeys.isEmpty() -> "none"
+                bgKeys[0] == FilterConfig.BG_ALL_KEY -> "all"
+                else -> "specific"
+            }
+            log("BGDECIDE", null, "sel=$sel key=${bgKeys.firstOrNull() ?: "-"} mac=${mac ?: "-"} extra=${extraMacs.joinToString(",")} bgMap=${config.bgMap.keys.joinToString(",")} pkg=$targetPackage")
+            lg("bg decide sel=$sel key=${bgKeys.firstOrNull() ?: "-"} mac=${mac ?: "-"} extra=$extraMacs bgMap=${config.bgMap.keys}")
             // 候选按序尝试：专属图拉不到（已删/拉取失败）就回退「全部设备」图，
             // 不再像旧版那样卡在失效的专属 key 上、把 all 也挡死。
-            for (key in config.bgKeysFor(mac)) {
+            for (key in bgKeys) {
                 val ver = config.bgMap[key] ?: continue
                 if (ver <= 0L) continue
                 val bundleReady = synchronized(bgLock) {
@@ -263,6 +276,7 @@ class MiConnectModule : XposedModule() {
                 lg("bgfetch start key=$key ver=$ver pkg=$targetPackage")
                 pendingBgRoot = WeakReference(root)
                 pendingBgMac = mac
+                pendingBgExtraMacs = extraMacs.ifEmpty { lastBgExtraMacs }
                 pendingBgCtx = appCtx
                 fetchBgBytes(appCtx, key, ver)
                 return
@@ -309,7 +323,7 @@ class MiConnectModule : XposedModule() {
                         log("BGFETCH", null, "bundle cached key=$key frames=${cached.size} pkg=$targetPackage")
                         val root0 = pendingBgRoot?.get()
                         val c0 = pendingBgCtx
-                        if (root0 != null && c0 != null) decorateRoot(root0, pendingBgMac, c0)
+                        if (root0 != null && c0 != null) decorateRoot(root0, pendingBgMac, c0, pendingBgExtraMacs)
                         return@Thread
                     }
                 }
@@ -497,7 +511,7 @@ class MiConnectModule : XposedModule() {
                 }
                 val root = pendingBgRoot?.get()
                 val c = pendingBgCtx
-                if (root != null && c != null) decorateRoot(root, pendingBgMac, c)
+                if (root != null && c != null) decorateRoot(root, pendingBgMac, c, pendingBgExtraMacs)
             } catch (t: Throwable) {
                 synchronized(bgLock) {
                     bgCache.remove(key)
@@ -685,13 +699,25 @@ class MiConnectModule : XposedModule() {
     private fun decorateWithBytes(root: View, bytes: ByteArray, key: String, version: Long, attempt: Int) {
         root.post {
             try {
-                if (config.bgMap[key] != version) return@post
+                if (config.bgMap[key] != version) {
+                    lg("bg skip version-mismatch key=$key want=$version have=${config.bgMap[key]} attempt=$attempt")
+                    return@post
+                }
                 val token = "$key:$version"
-                if (bgRootTokens[root] == token) {
+                val curCard = findCardIn(root)
+                if (bgRootTokens[root] == token && curCard?.background is ClippedBgDrawable) {
                     // 已贴好：重试轮次顺手把卡片背景里的动图再 start 一次，防首次启动时机不对
                     restartCardBg(root)
                     applyFontColorForRoot(root)
                 } else {
+                    // v2.23 竞态修复：系统弹窗动画/布局可能在贴图后把卡片
+                    // background 重设回白底，旧逻辑只看 token 就不再重贴，
+                    // 表现为间歇白底。重试轮次发现背景已被换掉就清 token 重贴。
+                    if (bgRootTokens[root] == token) {
+                        bgRootTokens.remove(root)
+                        curCard?.let { cardBgTokens.remove(it) }
+                        lg("bg overwritten by system, reapply key=$key attempt=$attempt")
+                    }
                     val card = findCardIn(root)
                     if (card != null && cardBgTokens[card] == token) {
                         // 同一张卡已经贴着同版本背景：只补 start，不重建（重建会从头播）
@@ -714,8 +740,10 @@ class MiConnectModule : XposedModule() {
                                     "key=$key bytes=${bytes.size} attempt=$attempt kind=${content.kind}",
                             )
                             if (config.debug) dumpHierarchy(root)
+                        } else {
+                            lg("bg skip content-or-apply-failed key=$key attempt=$attempt card=${card.javaClass.simpleName} content=${content != null}")
                         }
-                    } else if (attempt >= 6) {
+                    } else if (attempt >= 7) {
                         // 找不到卡片就放弃（旧版垫整窗兜底会糊满屏，已删）
                         lg("bg: no card found in window root=${root.javaClass.simpleName}")
                         if (config.debug) dumpHierarchy(root)
@@ -723,7 +751,7 @@ class MiConnectModule : XposedModule() {
                 }
             } catch (_: Throwable) {}
         }
-        if (attempt < 6) {
+        if (attempt < 7) {
             root.postDelayed(
                 { decorateWithBytes(root, bytes, key, version, attempt + 1) },
                 when (attempt) {
@@ -732,7 +760,8 @@ class MiConnectModule : XposedModule() {
                     2 -> 800L
                     3 -> 1500L
                     4 -> 2500L
-                    else -> 4000L
+                    5 -> 4000L
+                    else -> 6000L
                 },
             )
         }
@@ -1227,7 +1256,7 @@ class MiConnectModule : XposedModule() {
                             if (r != null && c != null) {
                                 r.post {
                                     try {
-                                        decorateRoot(r, lastBgMac, c)
+                                        decorateRoot(r, lastBgMac, c, lastBgExtraMacs)
                                     } catch (_: Throwable) {}
                                 }
                             }
@@ -3341,7 +3370,7 @@ class MiConnectModule : XposedModule() {
                                         try { activity.finish() } catch (_: Throwable) {}
                                     } else {
                                         // 弹窗被放行（自家耳机）：按这台设备挑背景图贴进卡片
-                                        applyPopupBackground(activity, probe.mac)
+                                        applyPopupBackground(activity, probe)
                                     }
                                 } else if (config.debug && (probe.mac != null || probe.deviceName != null)) {
                                     lg("activity pass ${activity.localClassName} mac=${probe.mac} name=${probe.deviceName}")
@@ -3418,7 +3447,7 @@ class MiConnectModule : XposedModule() {
                                 }
                                 // 放行的耳机窗口：弹窗若是独立窗口/Dialog，Activity 层
                                 // 够不到，就在这里给这个窗口的卡片贴背景
-                                decorateRoot(view, probe.mac, view.context.applicationContext)
+                                decorateRoot(view, probe.mac, view.context.applicationContext, probe.allMacs + probe.macCandidates)
                                 applyFontColorForRoot(view)
                             } else if (config.bgMap.isNotEmpty()) {
                                 // 改过名的耳机（如改成玩笑名）文字里没有任何耳机关键词，
@@ -3426,7 +3455,7 @@ class MiConnectModule : XposedModule() {
                                 // 的 MAC 兜底，只贴背景不参与拦截判定。
                                 val macHint = probe.mac ?: latestRecentMac(15_000L)
                                 if (macHint != null || config.bgMap.containsKey(FilterConfig.BG_ALL_KEY)) {
-                                    decorateRoot(view, macHint, view.context.applicationContext)
+                                    decorateRoot(view, macHint, view.context.applicationContext, probe.allMacs + probe.macCandidates + lastBgExtraMacs)
                                     applyFontColorForRoot(view)
                                 }
                             }
@@ -4540,6 +4569,11 @@ private class ClippedBgDrawable(
                 val cur = lazyFrames.frameCached(idx)
                 if (cur != null) lastLazyBmp = cur
                 val bmp = cur ?: lastLazyBmp
+                if (bmp == null) {
+                    // 首帧还没解出来：后台解并延时重绘，防白底定格
+                    lazyFrames.prefetchFrames(listOf(idx))
+                    gifHandler.postDelayed({ try { invalidateSelf() } catch (_: Throwable) {} }, 120L)
+                }
                 if (bmp != null) {
                     val src = cropRect(bmp.width, bmp.height, b.width(), b.height())
                     dstRect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
