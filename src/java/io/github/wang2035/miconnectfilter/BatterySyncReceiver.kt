@@ -55,7 +55,7 @@ class BatterySyncReceiver : BroadcastReceiver() {
             if (conn3 != null && ConnStore.update(context, mac, conn3)) changed = true
             val disc = intent.getBooleanExtra("disc", false)
             if (changed || disc) {
-                Thread { try { ConfSync.sync(context, force = disc) } catch (_: Throwable) {} }.start()
+                ConfSync.syncAsync(context, force = disc)
             }
         } catch (_: Throwable) {}
     }

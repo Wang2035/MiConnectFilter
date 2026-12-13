@@ -144,10 +144,12 @@ object ConnAuthority {
         return six to src
     }
 
-    /** 补值 seen 门控掩码：新鲜权威态才门控，过期/无状态不门控
-     *  （全见过），防进程重启/状态陈旧时把该显示的也挡掉。 */
+    /** 补值 seen 门控掩码（v2.25 与新鲜度解耦）：有记录就一直门控——
+     *  seen 是会话事实（本轮哪几个部位连上过），不随 5 分钟新鲜度过期；
+     *  旧版过期即全见过，关盖太快单耳连、佩戴超 5 分钟后盒/另一耳
+     *  又会被旧值补上。无记录才不门控（全见过）。nowMs 保留签名兼容。 */
     fun seenMask(state: ConnState?, nowMs: Long): Int =
-        if (fresh(state, nowMs)) state!!.seenMask and 0b111 else 0b111
+        state?.let { it.seenMask and 0b111 } ?: 0b111
 
     /**
      * 会话 seen 累积（蓝牙进程上报时算）：会话以全断联→连接为界——
@@ -256,7 +258,6 @@ data class FilterConfig(
 
     companion object {
         const val BG_ALL_KEY = "all"
-        const val FONT_SYSTEM = 0
         const val FONT_WHITE = 1
         const val FONT_BLACK = 2
 
@@ -322,6 +323,14 @@ data class FilterConfig(
 
         fun renderConn3Map(map: Map<String, String>): String =
             map.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value}" }
+
+        /** 同步去重签名用：剔除时间戳（v2.25）。conn3 每刷新一次时间戳
+         *  就变，带时间戳进签名则去重永不命中、接收侧每条都全量同步。 */
+        fun conn3Sig(map: Map<String, String>): String =
+            map.entries.sortedBy { it.key }.joinToString(";") { (k, v) ->
+                val st = parseConnState(v)
+                if (st == null) "$k:$v" else "$k:${st.left},${st.right},${st.box},${st.seenMask and 0b111}"
+            }
 
         fun parseConnState(text: String): ConnState? {
             val p = text.split(',').map { it.trim() }
@@ -492,7 +501,6 @@ object MacUtil {
         return cleaned.chunked(2).joinToString(":")
     }
 
-    fun isValid(raw: String?): Boolean = normalize(raw) != null
 
     /** 从任意文本里提取全部 MAC（冒号/横线分隔写法）。 */
     fun extractMacs(text: String?): List<String> {
@@ -730,8 +738,6 @@ object HookApps {
     val PACKAGES: Set<String> = Targets.PACKAGES + Targets.EARPHONE + Targets.SETTINGS
     val LABELS: Map<String, String> = Targets.LABELS +
         (Targets.EARPHONE to "小米耳机") + (Targets.SETTINGS to "设置")
-    /** 可选作用域：勾选才启用对应显示功能，未勾选完全不动作。 */
-    val OPTIONAL: List<String> = listOf(Targets.EARPHONE, Targets.SETTINGS)
 }
 
 /**
@@ -1135,10 +1141,14 @@ object EarphoneBattery {
  * 排队，到期由调用方 drain 后补发——任何路径都刷不出风暴。
  */
 class BatteryBcGate(private val minIntervalMs: Long) {
+    data class Item(val mac: String, val csv: String?, val disc: Boolean, val conn: String?)
+
     private class Slot {
         var lastSentAt: Long = Long.MIN_VALUE / 2
         var pendingCsv: String? = null
         var pendingDisc: Boolean = false
+        var pendingConn: String? = null
+        val hasPending: Boolean get() = pendingCsv != null || pendingDisc || pendingConn != null
     }
 
     private val slots = HashMap<String, Slot>()
@@ -1149,7 +1159,7 @@ class BatteryBcGate(private val minIntervalMs: Long) {
     @Synchronized
     fun offerTriple(mac: String, csv: String, nowMs: Long): String? {
         val s = slots.getOrPut(mac) { Slot() }
-        if (!s.pendingDisc && nowMs - s.lastSentAt >= minIntervalMs) {
+        if (!s.pendingDisc && s.pendingConn == null && nowMs - s.lastSentAt >= minIntervalMs) {
             s.lastSentAt = nowMs
             s.pendingCsv = null
             return csv
@@ -1162,7 +1172,7 @@ class BatteryBcGate(private val minIntervalMs: Long) {
     @Synchronized
     fun offerDisc(mac: String, nowMs: Long): Boolean {
         val s = slots.getOrPut(mac) { Slot() }
-        if (s.pendingCsv == null && nowMs - s.lastSentAt >= minIntervalMs) {
+        if (s.pendingCsv == null && s.pendingConn == null && nowMs - s.lastSentAt >= minIntervalMs) {
             s.lastSentAt = nowMs
             s.pendingDisc = false
             return true
@@ -1171,15 +1181,31 @@ class BatteryBcGate(private val minIntervalMs: Long) {
         return false
     }
 
-    /** 取出所有到期排队项 (mac, csv 或 null, 是否断开)；取出即记为已发。 */
+    /** 权威连接态 conn3 回传（v2.25 入闸门）：旧版 reportConnState 直发
+     *  绕过闸门，卡帖连发时 conn3 广播无下限。语义同 triple：窗口内
+     *  只留最新一份排队，与 triple/disc 同批 drain 不插队。 */
     @Synchronized
-    fun drain(nowMs: Long): List<Triple<String, String?, Boolean>> {
-        val out = ArrayList<Triple<String, String?, Boolean>>()
+    fun offerConn(mac: String, connCsv: String, nowMs: Long): String? {
+        val s = slots.getOrPut(mac) { Slot() }
+        if (s.pendingCsv == null && !s.pendingDisc && nowMs - s.lastSentAt >= minIntervalMs) {
+            s.lastSentAt = nowMs
+            s.pendingConn = null
+            return connCsv
+        }
+        s.pendingConn = connCsv
+        return null
+    }
+
+    /** 取出所有到期排队项；取出即记为已发。 */
+    @Synchronized
+    fun drain(nowMs: Long): List<Item> {
+        val out = ArrayList<Item>()
         for ((mac, s) in slots) {
-            if ((s.pendingCsv != null || s.pendingDisc) && nowMs - s.lastSentAt >= minIntervalMs) {
-                out.add(Triple(mac, s.pendingCsv, s.pendingDisc))
+            if (s.hasPending && nowMs - s.lastSentAt >= minIntervalMs) {
+                out.add(Item(mac, s.pendingCsv, s.pendingDisc, s.pendingConn))
                 s.pendingCsv = null
                 s.pendingDisc = false
+                s.pendingConn = null
                 s.lastSentAt = nowMs
             }
         }
@@ -1187,9 +1213,118 @@ class BatteryBcGate(private val minIntervalMs: Long) {
     }
 
     @Synchronized
-    fun hasPending(): Boolean = slots.values.any { it.pendingCsv != null || it.pendingDisc }
+    fun hasPending(): Boolean = slots.values.any { it.hasPending }
 }
 
+
+/**
+ * 诊断回传节流（纯逻辑，v2.25）：同原因 60 秒去重之外再加全局最小
+ * 间隔——旧版原因一变就发，判定在两种原因间乒乓时诊断广播无下限。
+ * force（安装心跳）可绕同原因去重，但仍受全局最小间隔约束；
+ * 没发出去不记账（调用方拿到 true 才真发，与旧语义一致）。
+ */
+class DiagGate(
+    private val minIntervalMs: Long = 2_000L,
+    private val sameReasonMs: Long = 60_000L,
+) {
+    private var lastReason: String = ""
+    private var lastAtMs: Long = Long.MIN_VALUE / 2
+
+    @Synchronized
+    fun offer(reason: String, nowMs: Long, force: Boolean = false): Boolean {
+        if (nowMs - lastAtMs < minIntervalMs) return false
+        if (!force && reason == lastReason && nowMs - lastAtMs < sameReasonMs) return false
+        lastReason = reason
+        lastAtMs = nowMs
+        return true
+    }
+}
+
+/**
+ * 配置同步合并器（纯逻辑，v2.25）：单线程执行 + latest-wins。
+ * 旧版每条电量回传都新起线程跑 sync，线程在 syncLock 上无界堆积；
+ * 现在同时只跑一轮，跑的过程中新到的请求只记 pending（force 取或），
+ * 本轮结束再补跑一轮，队列深度恒 ≤1。
+ */
+class SyncCoalescer {
+    private var running = false
+    private var pending = false
+    private var currentForce = false
+    private var pendingForce = false
+
+    /** 返回 true 表示调用方应启动一轮同步；false 表示已合并进待跑轮次。 */
+    @Synchronized
+    fun offer(force: Boolean): Boolean {
+        if (running) {
+            pending = true
+            pendingForce = pendingForce || force
+            return false
+        }
+        running = true
+        currentForce = force
+        return true
+    }
+
+    /** 本轮开始时取走本轮 force 标记（待跑轮次的 force 不串轮）。 */
+    @Synchronized
+    fun takeForce(): Boolean {
+        val f = currentForce
+        currentForce = false
+        return f
+    }
+
+    /** 本轮结束：有合并请求返回 true（调用方再跑一轮），否则停机。 */
+    @Synchronized
+    fun finish(): Boolean {
+        if (pending) {
+            pending = false
+            currentForce = pendingForce
+            pendingForce = false
+            return true
+        }
+        running = false
+        return false
+    }
+}
+
+/** 背景帧包内存预算纯逻辑（v2.25）。 */
+object BgBudget {
+    /** 解码采样倍数：长边压到 ≤ limit。旧条件 maxDim/(sample*2)>=limit
+     *  差一档，4095 长边 sample=1 全尺寸解（预算按 2048 算、实际近 2 倍）。 */
+    fun sampleSize(maxDim: Int, limit: Int): Int {
+        var sample = 1
+        while (maxDim / sample > limit) sample *= 2
+        return sample
+    }
+
+    /** 缓存淘汰数：按插入序（最旧在前）的像素表，淘汰到总像素 ≤ budget，
+     *  至少留最新 1 张。旧版 removeEldestEntry 一次只淘汰一张且 ≤3 张
+     *  豁免，大帧三张就能超预算长期驻留。 */
+    fun evictCount(pxOldestFirst: List<Long>, budgetPx: Long): Int {
+        var total = pxOldestFirst.sum()
+        var evict = 0
+        while (total > budgetPx && evict < pxOldestFirst.size - 1) {
+            total -= pxOldestFirst[evict]
+            evict++
+        }
+        return evict
+    }
+
+    /** 多 key 聚合预算：总量超 cap 时，从最旧 key 起淘汰（保留 keepKey），
+     *  返回要淘汰的 key。sizes 为 key->字节/像素（插入序旧→新）。 */
+    fun evictKeys(sizes: Map<String, Long>, cap: Long, keepKey: String): List<String> {
+        var total = sizes.values.sum()
+        if (total <= cap) return emptyList()
+        val out = ArrayList<String>()
+        for ((k, v) in sizes) {
+            if (total <= cap) break
+            if (k == keepKey) continue
+            out.add(k)
+            total -= v
+        }
+        return out
+    }
+}
 
 /**
  * 设备融合中心逐槽补值（纯逻辑，2026-12-12 v2.1）。

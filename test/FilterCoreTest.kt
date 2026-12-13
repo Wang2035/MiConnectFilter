@@ -185,12 +185,12 @@ fun main() {
     check("gate other mac unaffected", gate.offerTriple("BB", "80,80,80", 3_000L) == "80,80,80")
     check("gate drain early empty", gate.drain(5_999L).isEmpty())
     val drained = gate.drain(6_000L)
-    check("gate drain latest only", drained.size == 1 && drained[0].first == "AA" &&
-        drained[0].second == "58,65,90" && !drained[0].third)
+    check("gate drain latest only", drained.size == 1 && drained[0].mac == "AA" &&
+        drained[0].csv == "58,65,90" && !drained[0].disc && drained[0].conn == null)
     check("gate disc queues in window", !gate.offerDisc("AA", 6_500L))
     check("gate triple merges with disc", gate.offerTriple("AA", "57,65,90", 7_000L) == null)
     val drained2 = gate.drain(11_000L)
-    check("gate drain triple+disc", drained2.size == 1 && drained2[0].second == "57,65,90" && drained2[0].third)
+    check("gate drain triple+disc", drained2.size == 1 && drained2[0].csv == "57,65,90" && drained2[0].disc)
     check("gate no pending after drain", !gate.hasPending())
     check("gate disc sends after window", gate.offerDisc("AA", 16_000L))
     // 风暴模拟：1 秒内 offer 10000 次，最多立即发 1 次、排队只留 1 份
@@ -257,7 +257,7 @@ fun main() {
     check("gate2 disc queues", !gate2.offerDisc("AA", 1_000L))
     check("gate2 triple behind disc queues", gate2.offerTriple("AA", "59,65,90", 9_000L) == null)
     val d2 = gate2.drain(9_000L)
-    check("gate2 drain merged", d2.size == 1 && d2[0].second == "59,65,90" && d2[0].third)
+    check("gate2 drain merged", d2.size == 1 && d2[0].csv == "59,65,90" && d2[0].disc)
     // battery3 解析：坏 token 不错位、充电 bit 接受并掩掉
     val b3 = FilterConfig.parse("battery3=AABBCC112233:90,x,80\n")
     check("battery3 bad token drops entry no shift", b3.battery3[myKey] == null)
@@ -786,15 +786,75 @@ fun main() {
         val old = FilterConfig.parseConnState("-1,95,-1,12345")
         check("seen conn3 old format defaults all seen",
             old != null && old.seenMask == 0b111)
-        // 过期/无权威态不门控
+        // v2.25 seen 与新鲜度解耦：过期权威态仍门控，无记录才不门控
         val nowS = System.currentTimeMillis()
-        check("seen stale auth does not gate",
+        check("seen stale auth still gates",
             ConnAuthority.seenMask(
                 ConnState(-1, 95, -1, nowS - ConnAuthority.MAX_AGE_MS - 1, 4),
-                nowS) == 0b111)
+                nowS) == 4)
+        check("seen no state does not gate",
+            ConnAuthority.seenMask(null, nowS) == 0b111)
         check("seen fresh auth gates",
             ConnAuthority.seenMask(ConnState(-1, 95, -1, nowS, 4), nowS) == 4)
     }
+
+    // --- v2.25 全面检查修复 ---
+    // conn3 入闸门：窗口内排队只留最新、与 triple 同批 drain、不插队
+    val gate3 = BatteryBcGate(5_000L)
+    check("gate3 conn first sends", gate3.offerConn("AA", "-1,95,-1,1000,4", 1_000L) != null)
+    check("gate3 conn queues in window", gate3.offerConn("AA", "-1,94,-1,2000,4", 2_000L) == null)
+    check("gate3 conn queue keeps latest", gate3.offerConn("AA", "-1,93,-1,3000,4", 3_000L) == null)
+    check("gate3 triple behind conn queues", gate3.offerTriple("AA", "90,93,80", 9_000L) == null)
+    val d3 = gate3.drain(9_000L)
+    check("gate3 drain conn+triple merged",
+        d3.size == 1 && d3[0].conn == "-1,93,-1,3000,4" && d3[0].csv == "90,93,80")
+    // conn3 风暴模拟：1 秒 10000 次只立即发 1 次
+    val storm3 = BatteryBcGate(5_000L)
+    var imm3 = 0
+    for (i in 0 until 10_000) {
+        if (storm3.offerConn("AA", "-1,$i,-1,${1000 + i},4", 1_000L + i % 1_000) != null) imm3++
+    }
+    check("gate3 conn storm capped", imm3 == 1 && storm3.drain(6_000L).size == 1)
+    // 同步签名剔除时间戳：只差时间戳签名相同，槽位/seen 变签名不同
+    val sigA = FilterConfig.conn3Sig(mapOf("A090B5DB480D" to "-1,95,-1,1000,4"))
+    val sigB = FilterConfig.conn3Sig(mapOf("A090B5DB480D" to "-1,95,-1,999999,4"))
+    val sigC = FilterConfig.conn3Sig(mapOf("A090B5DB480D" to "-1,94,-1,1000,4"))
+    val sigD = FilterConfig.conn3Sig(mapOf("A090B5DB480D" to "-1,95,-1,1000,7"))
+    check("conn3 sig ignores ts", sigA == sigB)
+    check("conn3 sig slot change differs", sigA != sigC)
+    check("conn3 sig seen change differs", sigA != sigD)
+    // 诊断节流：全局最小间隔挡原因乒乓，同原因 60 秒，force 绕同原因不绕全局
+    val dg = DiagGate(minIntervalMs = 2_000L, sameReasonMs = 60_000L)
+    check("diag first sends", dg.offer("a", 0L))
+    check("diag pingpong blocked by global min", !dg.offer("b", 500L))
+    check("diag after global min sends", dg.offer("b", 2_000L))
+    check("diag same reason 60s blocked", !dg.offer("b", 10_000L))
+    check("diag force bypass same reason", dg.offer("b", 12_000L, force = true))
+    check("diag force still global min", !dg.offer("c", 12_500L, force = true))
+    // 同步合并：运行中请求合并、force 取或、结束补跑一轮后停机
+    val sc = SyncCoalescer()
+    check("coalescer first starts", sc.offer(false))
+    check("coalescer concurrent merged", !sc.offer(true) && !sc.offer(false))
+    check("coalescer force not yet taken", !sc.takeForce())
+    check("coalescer finish reruns once", sc.finish())
+    check("coalescer merged force kept", sc.takeForce())
+    check("coalescer finish stops", !sc.finish())
+    check("coalescer restart after stop", sc.offer(true) && sc.takeForce() && !sc.finish())
+    // 帧包预算：采样差一档修正、淘汰到预算内、聚合淘汰保 keep
+    check("sample 4095 to 2048", BgBudget.sampleSize(4095, 2048) == 2)
+    check("sample 2048 stays", BgBudget.sampleSize(2048, 2048) == 1)
+    check("sample 5759 to 2880", BgBudget.sampleSize(5759, 2880) == 2)
+    check("sample huge", BgBudget.sampleSize(20000, 2048) == 16)
+    check("evict three big frames to budget",
+        BgBudget.evictCount(listOf(12_000_000L, 12_000_000L, 12_000_000L), 30_000_000L) == 1)
+    check("evict keeps newest one",
+        BgBudget.evictCount(listOf(40_000_000L, 40_000_000L), 30_000_000L) == 1)
+    check("evict under budget none",
+        BgBudget.evictCount(listOf(1_000_000L, 2_000_000L), 30_000_000L) == 0)
+    check("evictKeys aggregate keeps new",
+        BgBudget.evictKeys(linkedMapOf("a" to 100L, "b" to 100L, "c" to 100L), 150L, "c") == listOf("a", "b"))
+    check("evictKeys under cap none",
+        BgBudget.evictKeys(linkedMapOf("a" to 10L), 150L, "a").isEmpty())
 
     println(if (failures == 0) "ALL TESTS PASSED" else "$failures FAILURES")
     if (failures > 0) kotlin.system.exitProcess(1)

@@ -65,20 +65,6 @@ object RootUtil {
         return code == 0 && out.contains("uid=0")
     }
 
-    /** KernelSU / Magisk 任一存在即可（配置同步只依赖 su，不依赖具体方案）。 */
-    fun checkRootManager(): String {
-        val (_, out) = execSu(
-            "ls -d /data/adb/ksu /data/adb/magisk /data/adb/ap 2>/dev/null; " +
-                "command -v ksud magisk 2>/dev/null"
-        )
-        return when {
-            out.contains("ksu") || out.contains("ksud") -> "KernelSU"
-            out.contains("magisk") -> "Magisk"
-            out.contains("/ap") -> "APatch"
-            else -> "su 可用（方案未识别）"
-        }
-    }
-
     fun checkLspd(): Boolean {
         val (code, _) = execSu("ls -d /data/adb/lspd /data/adb/modules/*lsp* 2>/dev/null")
         return code == 0
@@ -110,11 +96,6 @@ object RootUtil {
             if (parts.size == 2) map[parts[0]] = parts[1]
         }
         return pkgs.map { it to (map[it] ?: "failed") }
-    }
-
-    fun readLogTail(lines: Int = 60): String {
-        val (_, out) = execSu("tail -n $lines ${ConfSync.LOG_PATH} 2>/dev/null")
-        return out
     }
 
     fun clearLog(): Boolean {
@@ -475,9 +456,6 @@ object ConfSync {
     fun scopeChecked(ctx: Context, pkg: String): Boolean? =
         scopeCheckedSet(ctx)?.let { pkg in it }
 
-    fun scopeCheckedAt(ctx: Context): Long =
-        safeLong(prefs(ctx), "scope_checked_at", 0L)
-
     fun scopeSource(ctx: Context): String =
         safeString(prefs(ctx), "scope_source", null) ?: "unknown"
 
@@ -537,7 +515,9 @@ object ConfSync {
             // 去重：内容一字未变且 10 秒内刚广播过就跳过。每次 sync 都十二连发，
             // 各目标进程被反复唤醒处理同一份配置（广播风暴），弹窗路径也跟着受累；
             // 新起的进程有主动拉取 + 私有缓存兜底，不靠这波重复广播。
-            val sig = "${v.enabled}|$wlCsv|${v.bypassUntilMs}|${v.debug}|$bgCsv|$bgOptsCsv|${v.batterySync}|$battery3Csv|${v.batteryKeep}|$conn3Csv"
+            // conn3 签名剔除时间戳（v2.25）：时间戳每刷新必变，带进去
+            // 去重永不命中，接收侧每条 conn3 都触发全量同步广播
+            val sig = "${v.enabled}|$wlCsv|${v.bypassUntilMs}|${v.debug}|$bgCsv|$bgOptsCsv|${v.batterySync}|$battery3Csv|${v.batteryKeep}|${FilterConfig.conn3Sig(v.conn3)}"
             val nowMs = System.currentTimeMillis()
             // 去重判断与登记必须原子：并发 sync（电量回传线程/设置页操作/拉取回复）
             // 同时进来时，非原子判断会让两边都以为没发过，重复广播一轮。
@@ -588,7 +568,7 @@ object ConfSync {
                     .append(" --ez battery_keep ").append(if (v.batteryKeep) "true" else "false")
                     .append(" --el seq ").append(seq)
             }
-            Thread { RootUtil.execSu(am.toString()) }.start()
+            submitAmBroadcast(am.toString())
         } catch (_: Throwable) {}
     }
 
@@ -620,6 +600,46 @@ object ConfSync {
     }
 
     private val syncLock = Any()
+
+    // am 广播冗余通道合并（v2.25）：旧版每次广播新起线程跑 su，
+    // 并发 sync 时线程无界堆积。单线程 + latest-wins：只留最新一份
+    // 命令（配置快照以最新为准），队列深度恒 ≤1。
+    private val amLock = Any()
+    private var amPending: String? = null
+    private var amRunning = false
+
+    private fun submitAmBroadcast(cmd: String) {
+        synchronized(amLock) {
+            amPending = cmd
+            if (amRunning) return
+            amRunning = true
+        }
+        Thread {
+            while (true) {
+                val next = synchronized(amLock) {
+                    val c = amPending
+                    amPending = null
+                    if (c == null) amRunning = false
+                    c
+                } ?: break
+                try { RootUtil.execSu(next) } catch (_: Throwable) {}
+            }
+        }.apply { isDaemon = true; name = "mcf-am-bc" }.start()
+    }
+
+    // 配置同步合并（v2.25）：单线程执行 + latest-wins，见 SyncCoalescer。
+    private val syncCoalescer = SyncCoalescer()
+
+    /** 异步同步：并发请求合并成至多两轮，不再每条回传新起线程堆在锁上。 */
+    fun syncAsync(ctx: Context, force: Boolean = false) {
+        if (!syncCoalescer.offer(force)) return
+        val appCtx = ctx.applicationContext ?: ctx
+        Thread {
+            do {
+                try { sync(appCtx, force = syncCoalescer.takeForce()) } catch (_: Throwable) {}
+            } while (syncCoalescer.finish())
+        }.apply { isDaemon = true; name = "mcf-sync" }.start()
+    }
 
     /** 双通道同步：文件（普通进程读）+ 广播（系统进程内存收）。
      *  全程串行：并发 sync 共用同一临时文件会拷到撕裂内容；落盘走

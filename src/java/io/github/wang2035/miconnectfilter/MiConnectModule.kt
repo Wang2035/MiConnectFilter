@@ -117,6 +117,34 @@ class MiConnectModule : XposedModule() {
     private val bgMissing = HashSet<String>()
     private val bgMissingAt = HashMap<String, Long>()
 
+    /** 多 key 聚合预算硬顶（v2.25，调用方须持 bgLock）：预热会把全部
+     *  key 的帧包/字节/GIF 帧都拉进内存，旧版每 key 各自一份预算、
+     *  聚合无顶，key 多时蓝牙进程 OOM。字节总量 ≤160MB、GIF 帧像素
+     *  ≤24M、poster ≤4 张，超了从最旧 key 淘汰（保留刚存的 keepKey）。 */
+    private fun trimBgCachesLocked(keepKey: String) {
+        try {
+            val byteSizes = LinkedHashMap<String, Long>()
+            for ((k, v) in bgCache) byteSizes[k] = v.size.toLong()
+            for (k in BgBudget.evictKeys(byteSizes, 160L * 1024 * 1024, keepKey)) {
+                bgCache.remove(k)
+            }
+            val gifPx = LinkedHashMap<String, Long>()
+            for ((k, frames) in bgGifFrames) {
+                gifPx[k] = frames.sumOf { it.width.toLong() * it.height }
+            }
+            val keepGif = gifPx.keys.lastOrNull { it.startsWith("$keepKey:") } ?: ""
+            for (k in BgBudget.evictKeys(gifPx, 24_000_000L, keepGif)) {
+                bgGifFrames.remove(k)
+                bgGifDelays.remove(k)
+            }
+            while (bgVideoPoster.size > 4) {
+                val eldest = bgVideoPoster.keys.firstOrNull { !it.startsWith("$keepKey:") }
+                    ?: break
+                bgVideoPoster.remove(eldest)
+            }
+        } catch (_: Throwable) {}
+    }
+
     private fun markBgMissing(key: String) {
         bgMissing.add(key)
         bgMissingAt[key] = SystemClock.elapsedRealtime()
@@ -435,6 +463,7 @@ class MiConnectModule : XposedModule() {
                     synchronized(bgLock) {
                         if (bytes != null && bytes.isNotEmpty()) {
                             bgCache[key] = bytes
+                            trimBgCachesLocked(key)
                             clearBgMissing(key)
                         } else {
                             bgCache.remove(key)
@@ -467,8 +496,20 @@ class MiConnectModule : XposedModule() {
                                 )
                             }
                             if (poster != null) {
+                                // 海报帧原尺寸可达 4K（~33MB/张）：压到长边 ≤2048 再缓存
+                                val pm = maxOf(poster.width, poster.height)
+                                if (pm > 2048) {
+                                    val sc = 2048f / pm
+                                    poster = android.graphics.Bitmap.createScaledBitmap(
+                                        poster,
+                                        (poster.width * sc).toInt().coerceAtLeast(1),
+                                        (poster.height * sc).toInt().coerceAtLeast(1),
+                                        true,
+                                    )
+                                }
                                 synchronized(bgLock) {
                                     bgVideoPoster["$key:$version"] = poster
+                                    trimBgCachesLocked(key)
                                 }
                                 lg("bg video poster key=$key ${poster.width}x${poster.height}")
                             }
@@ -497,6 +538,7 @@ class MiConnectModule : XposedModule() {
                                 bgGifFrames["$key:$version"] = bitmaps
                                 bgGifDelays["$key:$version"] =
                                     IntArray(frames.size) { frames[it].delayMs }
+                                trimBgCachesLocked(key)
                             }
                             log("BGGIF", null, "key=$key frames=${frames.size} pkg=$targetPackage")
                             lg("bg gif decoded key=$key frames=${frames.size}")
@@ -623,9 +665,8 @@ class MiConnectModule : XposedModule() {
     private fun decodeSampled(bytes: ByteArray): android.graphics.Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sample = 1
         val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-        while (maxDim / (sample * 2) >= 2880) sample *= 2
+        val sample = BgBudget.sampleSize(maxDim, 2880)
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
@@ -670,7 +711,18 @@ class MiConnectModule : XposedModule() {
         }
         if (Build.VERSION.SDK_INT >= 28) {
             try {
-                val d = ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer.wrap(bytes)))
+                val src = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                val d = ImageDecoder.decodeDrawable(src) { decoder, info, _ ->
+                    // 长边压到 ≤2880，防超大 WebP 全尺寸解码爆宿主内存
+                    val m = maxOf(info.size.width, info.size.height)
+                    if (m > 2880) {
+                        val scale = 2880f / m
+                        decoder.setTargetSize(
+                            (info.size.width * scale).toInt().coerceAtLeast(1),
+                            (info.size.height * scale).toInt().coerceAtLeast(1),
+                        )
+                    }
+                }
                 if (d is AnimatedImageDrawable) {
                     // WebP 等系统动图：播一次停靠 repeatCount，其余模式退化为循环
                     try {
@@ -719,11 +771,20 @@ class MiConnectModule : XposedModule() {
                         lg("bg overwritten by system, reapply key=$key attempt=$attempt")
                     }
                     val card = findCardIn(root)
-                    if (card != null && cardBgTokens[card] == token) {
+                    if (card != null && cardBgTokens[card] == token &&
+                        card.background is ClippedBgDrawable) {
                         // 同一张卡已经贴着同版本背景：只补 start，不重建（重建会从头播）
                         restartCardBg(root)
                         applyFontColorForRoot(root)
                     } else if (card != null) {
+                        // v2.25：card token 命中但 background 已被系统换回白底
+                        // （root token 未命中时走这条）同样清 token 重贴，
+                        // 旧版只 restart 不重贴，白底定格到弹窗关闭
+                        if (cardBgTokens[card] == token) {
+                            cardBgTokens.remove(card)
+                            bgRootTokens.remove(root)
+                            lg("bg overwritten by system (card), reapply key=$key attempt=$attempt")
+                        }
                         val content = buildBgContent(bytes, key, version)
                         if (content != null && applyToCard(card, content, key)) {
                             bgRootTokens[root] = token
@@ -1767,8 +1828,8 @@ class MiConnectModule : XposedModule() {
             try {
                 while (batteryBcGate.hasPending()) {
                     Thread.sleep(1_000L)
-                    for ((mac, csv, disc) in batteryBcGate.drain(System.currentTimeMillis())) {
-                        sendBatteryBc(mac, csv, disc)
+                    for (item in batteryBcGate.drain(System.currentTimeMillis())) {
+                        sendBatteryBc(item.mac, item.csv, item.disc, item.conn)
                     }
                 }
             } catch (_: Throwable) {
@@ -1817,8 +1878,15 @@ class MiConnectModule : XposedModule() {
                 config = config.copy(conn3 = next)
                 busConfig?.let { bc -> busConfig = bc.copy(conn3 = next) }
             }
-            sendBatteryBc(mac, null, false, connCsv)
-            lg("conn state report $mac $connCsv")
+            // v2.25 入闸门：与 triple/disc 同批限速，卡帖连发不再直发刷广播
+            val toSend = batteryBcGate.offerConn(mac, connCsv, now)
+            if (toSend != null) {
+                sendBatteryBc(mac, null, false, toSend)
+                lg("conn state report $mac $connCsv")
+            } else {
+                ensureBatteryBcFlush()
+                lg("conn state queued (rate limit) $mac $connCsv")
+            }
         } catch (_: Throwable) {}
     }
 
@@ -2156,15 +2224,12 @@ class MiConnectModule : XposedModule() {
     // 配置状态，经 BATTERY_SYNC 扩展字段回设置页落 prefs，诊断导出能看到。
     // v2.0/v2.1 融合不显示盲修两轮的教训：没有诊断面就只能猜。
     // 节流：原因变化才发，或同原因至少隔 60 秒；安装结果必发一次。
-    @Volatile private var fusionDiagLast: String = ""
-    @Volatile private var fusionDiagAtMs: Long = 0L
+    private val fusionDiagGate = DiagGate()
 
     private fun reportFusionDiag(reason: String, force: Boolean = false) {
         try {
             val now = SystemClock.elapsedRealtime()
-            if (!force && reason == fusionDiagLast && now - fusionDiagAtMs < 60_000L) return
-            fusionDiagLast = reason
-            fusionDiagAtMs = now
+            if (!fusionDiagGate.offer(reason, now, force)) return
             val app = appContext ?: return
             val proc = try {
                 Class.forName("android.app.ActivityThread")
@@ -2500,8 +2565,7 @@ class MiConnectModule : XposedModule() {
     // 改 true 并重新填充，防片段刷新把刚补的显示藏回去。不改
     // DeviceElectricInfo 本体（LiveDataBus 其他观察者共用同一对象）。
 
-    @Volatile private var earphoneDiagLast: String = ""
-    @Volatile private var earphoneDiagAtMs: Long = 0L
+    private val earphoneDiagGate = DiagGate()
     /** 最近一次 onBatteryChanged 的六元表与设备，供 dealVisible 拦截判定。 */
     @Volatile private var earphoneLastSix: List<Int>? = null
     @Volatile private var earphoneLastMac: String? = null
@@ -2517,9 +2581,7 @@ class MiConnectModule : XposedModule() {
             if (appContext == null) ensureConfigBus()
             val app = appContext ?: return
             val now = SystemClock.elapsedRealtime()
-            if (!force && reason == earphoneDiagLast && now - earphoneDiagAtMs < 60_000L) return
-            earphoneDiagLast = reason
-            earphoneDiagAtMs = now
+            if (!earphoneDiagGate.offer(reason, now, force)) return
             val diag = "reason=$reason proc=${processName()} src=$configSource " +
                 "wl=${config.whitelist.size} battery3=${config.battery3.keys} " +
                 "sync=${config.batterySync} keep=${config.batteryKeep} seq=${config.seq}"
@@ -2551,8 +2613,7 @@ class MiConnectModule : XposedModule() {
     // 真实槽不碰。设备身份 mDevice 全部地址查白名单（BLE/经典双地址教训）。
     // 不写蓝牙框架、不落文件；未勾选作用域时本进程不注入、完全不启用。
 
-    @Volatile private var settingsDiagLast: String = ""
-    @Volatile private var settingsDiagAtMs: Long = 0L
+    private val settingsDiagGate = DiagGate()
 
     /** 当前进程名（诊断区分主进程/:remote 等子进程，v2.18）。 */
     private fun processName(): String = try {
@@ -2576,9 +2637,7 @@ class MiConnectModule : XposedModule() {
             if (appContext == null) ensureConfigBus()
             val app = appContext ?: return
             val now = SystemClock.elapsedRealtime()
-            if (!force && reason == settingsDiagLast && now - settingsDiagAtMs < 60_000L) return
-            settingsDiagLast = reason
-            settingsDiagAtMs = now
+            if (!settingsDiagGate.offer(reason, now, force)) return
             val diag = "reason=$reason proc=${processName()} src=$configSource " +
                 "wl=${config.whitelist.size} battery3=${config.battery3.keys} " +
                 "sync=${config.batterySync} keep=${config.batteryKeep} seq=${config.seq}"
@@ -4188,8 +4247,11 @@ private class LazyFrames private constructor(
     private val queued: MutableSet<Int> =
         java.util.Collections.synchronizedSet(HashSet())
 
-    // 缓存像素预算（位图内存约 = 像素 × 4 字节）
-    private val pxBudget = 30_000_000L
+    // 缓存像素预算（位图内存约 = 像素 × 4 字节）。多 key 聚合硬顶
+    // （v2.25）：全部 LazyFrames 实例共享 30M 像素总预算，按存活实例数
+    // 均分，预热多 key 时不再每 key 一份 30M 叠加爆蓝牙进程内存。
+    private val pxBudget: Long
+        get() = 30_000_000L / maxOf(1, liveInstances.get())
 
     // 一帧的像素数（首帧解出后实测）：预取窗口按 预算/帧像素 定——窗口比缓存能装的
     // 帧数还大时，还没播到的帧会被先挤出缓存、回头再重解，是掉帧的主因之一
@@ -4206,21 +4268,39 @@ private class LazyFrames private constructor(
         return ((pxBudget / px).toInt() - 2).coerceIn(5, 18)
     }
 
-    // 解码缓存按像素预算淘汰：原画质帧一张就好几 MB，只按张数算会爆内存
-    private val cache = object : java.util.LinkedHashMap<Int, android.graphics.Bitmap>(
-        16, 0.75f, true,
-    ) {
-        override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<Int, android.graphics.Bitmap>,
-        ): Boolean {
-            if (size <= 3) return false
-            var px = 0L
-            for (b in values) px += b.width.toLong() * b.height
-            return px > pxBudget
+    // 解码缓存按像素预算淘汰（访问序 LRU）：写入后循环淘汰到预算内
+    // （至少留最新 1 张）。旧版 removeEldestEntry 一次只淘汰一张且
+    // ≤3 张豁免，大帧三张超预算长期驻留。
+    private val cache = java.util.LinkedHashMap<Int, android.graphics.Bitmap>(16, 0.75f, true)
+
+    private fun cachePut(i: Int, bmp: android.graphics.Bitmap) {
+        synchronized(this) {
+            cache[i] = bmp
+            val pxList = cache.values.map { it.width.toLong() * it.height }
+            val evict = BgBudget.evictCount(pxList, pxBudget)
+            if (evict > 0) {
+                val it = cache.keys.iterator()
+                var n = evict
+                while (n > 0 && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                    n--
+                }
+            }
         }
     }
 
     val size: Int get() = delays.size
+
+    private val closedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    init {
+        liveInstances.incrementAndGet()
+    }
+
+    companion object {
+        private val liveInstances = java.util.concurrent.atomic.AtomicInteger(0)
+    }
 
     private fun readJpeg(i: Int): ByteArray? {
         val zf = zipFile
@@ -4244,9 +4324,8 @@ private class LazyFrames private constructor(
         val bmp = try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpg, 0, jpg.size, bounds)
-            var sample = 1
             val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim / (sample * 2) >= 2048) sample *= 2
+            val sample = BgBudget.sampleSize(maxDim, 2048)
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeByteArray(jpg, 0, jpg.size, opts)
         } catch (_: Throwable) {
@@ -4261,7 +4340,7 @@ private class LazyFrames private constructor(
     fun frame(i: Int): android.graphics.Bitmap? {
         synchronized(this) { cache[i]?.let { return it } }
         val bmp = decodeRaw(i) ?: return null
-        synchronized(this) { cache[i] = bmp }
+        cachePut(i, bmp)
         return bmp
     }
 
@@ -4292,9 +4371,7 @@ private class LazyFrames private constructor(
                 decodePool.execute {
                     try {
                         if (idx in wanted && frameCached(idx) == null) {
-                            decodeRaw(idx)?.let { bmp ->
-                                synchronized(this) { cache[idx] = bmp }
-                            }
+                            decodeRaw(idx)?.let { bmp -> cachePut(idx, bmp) }
                         }
                     } catch (_: Throwable) {
                     } finally {
@@ -4313,6 +4390,10 @@ private class LazyFrames private constructor(
     }
 
     fun close() {
+        if (closedOnce.compareAndSet(false, true)) {
+            liveInstances.decrementAndGet()
+            synchronized(this) { cache.clear() }
+        }
         try { decodePool.shutdownNow() } catch (_: Throwable) {}
         try { zipFile?.close() } catch (_: Throwable) {}
     }
@@ -4331,7 +4412,6 @@ private class ClippedBgDrawable(
 ) : Drawable(), Drawable.Callback {
 
     private val path = Path()
-    private val srcRect = Rect()
     private val dstRect = RectF()
 
     // ---- 视频直放（原视频字节在时才建播放器；帧经主线程回调刷新） ----
